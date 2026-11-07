@@ -5,10 +5,10 @@ import { ApiError } from '../middleware/errorMiddleware.js';
  */
 export function validateLogin(req, res, next) {
   try {
-    const { username, email, password } = req.body;
-    const identifier = username || email;
+    const { username, email, identifier, password } = req.body;
+    const finalIdentifier = identifier || username || email;
 
-    if (!identifier || typeof identifier !== 'string' || !identifier.trim()) {
+    if (!finalIdentifier || typeof finalIdentifier !== 'string' || !finalIdentifier.trim()) {
       throw new ApiError('Username or email is required.', 400);
     }
 
@@ -17,7 +17,7 @@ export function validateLogin(req, res, next) {
     }
 
     req.validatedAuth = {
-      identifier: identifier.trim(),
+      identifier: finalIdentifier.trim(),
       password: password.trim()
     };
     next();

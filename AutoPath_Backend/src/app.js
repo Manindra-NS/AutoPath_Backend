@@ -10,6 +10,7 @@ import stopRoutes from './routes/stopRoutes.js';
 import routeRoutes from './routes/routeRoutes.js';
 import locationRoutes from './routes/locationRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import contributionRoutes from './routes/contributionRoutes.js';
 
 const app = express();
 
@@ -23,26 +24,36 @@ app.use(
 
 // Cross-Origin Resource Sharing (CORS) Configuration
 const allowedOrigins = config.corsOrigins;
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (such as mobile apps, curl, or Postman)
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.indexOf(origin) !== -1 || allowedOrigins.includes('*')) {
-        callback(null, true);
-      } else {
-        // In local development, permit any localhost / 127.0.0.1 port
-        if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-          return callback(null, true);
-        }
-        callback(new Error(`CORS blocked request from origin: ${origin}`));
+const corsOptions = {
+  origin: (origin, callback) => {
+    // Allow requests with no origin (such as mobile apps, curl, or Postman)
+    if (!origin) return callback(null, true);
+    if (allowedOrigins.indexOf(origin) !== -1 || allowedOrigins.includes('*')) {
+      callback(null, true);
+    } else {
+      // In local development, permit any localhost, 127.0.0.1, or IPv6 [::1] port
+      if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin)) {
+        return callback(null, true);
       }
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Accept', 'Authorization']
-  })
-);
+      callback(new Error(`CORS blocked request from origin: ${origin}`));
+    }
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+  allowedHeaders: [
+    'Content-Type',
+    'Accept',
+    'Authorization',
+    'X-Requested-With',
+    'Origin',
+    'Access-Control-Request-Headers',
+    'Access-Control-Request-Method'
+  ],
+  exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset']
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Body Parsers
 app.use(express.json({ limit: '10mb' }));
@@ -85,6 +96,7 @@ app.use('/api/stands', stopRoutes);
 app.use('/api/routes', routeRoutes);
 app.use('/api/locations', locationRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/contributions', contributionRoutes);
 
 // Root landing endpoint
 app.get('/', (req, res) => {

@@ -532,3 +532,73 @@ export async function deleteStop(id) {
   return { success: true, message: `Stop '${id}' deleted.` };
 }
 
+/**
+ * Ensures an administrator account exists in the database.
+ * If no admin exists, creates the initial administrator from environment variables.
+ */
+export async function ensureDefaultAdmin() {
+  const { username, email, password } = config.admin;
+  if (!username || !password) return null;
+
+  const existingCountRes = await query('SELECT COUNT(*) as count FROM admins WHERE is_active = TRUE');
+  const count = parseInt(existingCountRes.rows[0].count, 10);
+
+  if (count === 0) {
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(password, salt);
+
+    const insertSql = `
+      INSERT INTO admins (username, email, password_hash, role, is_active)
+      VALUES ($1, $2, $3, 'admin', TRUE)
+      ON CONFLICT (username) DO NOTHING
+      RETURNING id, username, email, role, created_at
+    `;
+    const result = await query(insertSql, [username, email, passwordHash]);
+    if (result.rows.length > 0) {
+      console.log(`👤 [AutoPath] Initial administrator bootstrap complete for: ${username}`);
+      return result.rows[0];
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resets an administrator's password.
+ * Uses the existing bcrypt password hashing mechanism.
+ */
+export async function resetAdminPassword(identifier, newPassword) {
+  if (!identifier || !newPassword) {
+    throw new ApiError('Identifier (username/email) and new password are required.', 400);
+  }
+
+  if (newPassword.length < 6) {
+    throw new ApiError('Password must be at least 6 characters long.', 400);
+  }
+
+  const findSql = `
+    SELECT id, username, email FROM admins
+    WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
+  `;
+  const findRes = await query(findSql, [identifier]);
+
+  if (findRes.rows.length === 0) {
+    throw new ApiError(`Administrator '${identifier}' not found in database.`, 404);
+  }
+
+  const salt = await bcrypt.genSalt(10);
+  const passwordHash = await bcrypt.hash(newPassword, salt);
+
+  const updateSql = `
+    UPDATE admins SET
+      password_hash = $1,
+      is_active = TRUE,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = $2
+    RETURNING id, username, email, role, updated_at
+  `;
+
+  const updateRes = await query(updateSql, [passwordHash, findRes.rows[0].id]);
+  return updateRes.rows[0];
+}
+

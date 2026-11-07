@@ -214,8 +214,11 @@ export async function searchRoutes(from = '', to = '', options = {}) {
 
 /**
  * Retrieves a single route by ID with complete ordered points and stops.
+ * Optionally accepts a client for queries inside managed transactions.
  */
-export async function getRouteById(id) {
+export async function getRouteById(id, dbClient = null) {
+  const runner = dbClient || { query: (text, params) => query(text, params) };
+
   const routeSql = `
     SELECT 
       r.*,
@@ -236,7 +239,7 @@ export async function getRouteById(id) {
     JOIN stops dest ON r.destination_stop_id = dest.id
     WHERE r.id = $1 AND r.is_active = TRUE
   `;
-  const routeResult = await query(routeSql, [id]);
+  const routeResult = await runner.query(routeSql, [id]);
 
   if (routeResult.rows.length === 0) {
     throw new ApiError(`Route with ID '${id}' not found.`, 404);
@@ -249,7 +252,7 @@ export async function getRouteById(id) {
     WHERE route_id = $1
     ORDER BY sequence_number ASC
   `;
-  const pointsResult = await query(pointsSql, [id]);
+  const pointsResult = await runner.query(pointsSql, [id]);
 
   // Fetch ordered passenger boarding stops
   const stopsSql = `
@@ -258,7 +261,7 @@ export async function getRouteById(id) {
     WHERE route_id = $1
     ORDER BY order_index ASC
   `;
-  const stopsResult = await query(stopsSql, [id]);
+  const stopsResult = await runner.query(stopsSql, [id]);
 
   return formatFullRoute(routeResult.rows[0], pointsResult.rows, stopsResult.rows);
 }

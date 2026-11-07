@@ -14,6 +14,10 @@ export async function setupTestEnvironment() {
   process.env.NODE_ENV = 'test';
   process.env.USE_MEMORY_DB = 'true';
 
+  // Ensure standard test credentials during automated testing
+  config.admin.username = 'admin';
+  config.admin.password = 'Admin@AutoPath2026';
+
   // Initialize in-memory PostgreSQL engine for ultra-fast, isolated testing
   initInMemoryDb();
 

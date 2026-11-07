@@ -9,6 +9,7 @@
     "dev": "node --watch src/server.js",
     "migrate": "node database/migrate.js",
     "seed": "node database/seed.js",
+    "bootstrap:admin": "node database/bootstrap_admin.js",
     "test": "node --test tests/**/*.test.js"
   },
   "keywords": [

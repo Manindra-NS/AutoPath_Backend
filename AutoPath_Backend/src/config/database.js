@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import pg from 'pg';
 import { newDb } from 'pg-mem';
 import { config } from './environment.js';
@@ -15,7 +16,7 @@ function createPgPool() {
         ssl: config.db.ssl,
         max: config.db.max,
         idleTimeoutMillis: config.db.idleTimeoutMillis,
-        connectionTimeoutMillis: 2000
+        connectionTimeoutMillis: config.db.connectionTimeoutMillis || 10000
       }
     : {
         host: config.db.host,
@@ -26,7 +27,7 @@ function createPgPool() {
         ssl: config.db.ssl,
         max: config.db.max,
         idleTimeoutMillis: config.db.idleTimeoutMillis,
-        connectionTimeoutMillis: 2000
+        connectionTimeoutMillis: config.db.connectionTimeoutMillis || 10000
       };
 
   return new Pool(poolConfig);
@@ -45,6 +46,13 @@ export function initInMemoryDb() {
     args: [],
     returns: memoryDb.public.getType('timestamp with time zone'),
     implementation: () => new Date()
+  });
+
+  memoryDb.public.registerFunction({
+    name: 'gen_random_uuid',
+    args: [],
+    returns: memoryDb.public.getType('text'),
+    implementation: () => crypto.randomUUID()
   });
 
   isInMemory = true;

@@ -137,6 +137,39 @@ and exact road-following polyline coordinates.
           error: { type: 'string', example: 'Detailed error message' },
           message: { type: 'string', example: 'Detailed error message' }
         }
+      },
+      RouteSubmission: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', format: 'uuid', example: 'd3b07384-d113-46d4-839e-e6afc1070243' },
+          start_name: { type: 'string', example: 'Jadavpur 8B Bus Stand' },
+          end_name: { type: 'string', example: 'Tollygunge Metro Station' },
+          start_latitude: { type: 'number', example: 22.4988 },
+          start_longitude: { type: 'number', example: 88.3712 },
+          end_latitude: { type: 'number', example: 22.4998 },
+          end_longitude: { type: 'number', example: 88.3456 },
+          route_points: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                sequence: { type: 'integer', example: 1 },
+                latitude: { type: 'number', example: 22.4988 },
+                longitude: { type: 'number', example: 88.3712 }
+              }
+            }
+          },
+          route_name: { type: 'string', example: 'Jadavpur 8B – Tollygunge Metro Direct' },
+          description: { type: 'string', example: 'Direct auto corridor via Prince Anwar Shah Road' },
+          estimated_fare: { type: 'string', example: '₹15 Fixed' },
+          distance_km: { type: 'number', example: 3.45 },
+          submitted_by: { type: 'string', example: 'commuter@autopath.kolkata.in' },
+          status: { type: 'string', enum: ['pending', 'approved', 'rejected'], example: 'pending' },
+          verification_notes: { type: 'string', nullable: true },
+          approved_route_id: { type: 'string', nullable: true },
+          created_at: { type: 'string', format: 'date-time' },
+          reviewed_at: { type: 'string', format: 'date-time', nullable: true }
+        }
       }
     }
   },
@@ -396,6 +429,121 @@ and exact road-following polyline coordinates.
           { name: 'pointId', in: 'path', required: true, schema: { type: 'integer' } }
         ],
         responses: { 200: { description: 'Point deleted' } }
+      }
+    },
+    '/contributions': {
+      post: {
+        tags: ['Contributions'],
+        summary: 'Submit a new community auto route for review',
+        description: 'Allows website visitors to submit manually selected auto route coordinates within the Kolkata service area.',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['start_name', 'end_name', 'start_latitude', 'start_longitude', 'end_latitude', 'end_longitude', 'route_points'],
+                properties: {
+                  start_name: { type: 'string', example: 'Jadavpur 8B Bus Stand' },
+                  end_name: { type: 'string', example: 'Tollygunge Metro Station' },
+                  start_latitude: { type: 'number', example: 22.4988 },
+                  start_longitude: { type: 'number', example: 88.3712 },
+                  end_latitude: { type: 'number', example: 22.4998 },
+                  end_longitude: { type: 'number', example: 88.3456 },
+                  route_name: { type: 'string', example: 'Jadavpur 8B – Tollygunge Metro Direct' },
+                  description: { type: 'string', example: 'Shared auto route along Prince Anwar Shah Road' },
+                  estimated_fare: { type: 'string', example: '₹15 Fixed' },
+                  submitted_by: { type: 'string', example: 'visitor@autopath.kolkata.in' },
+                  route_points: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        sequence: { type: 'integer', example: 1 },
+                        latitude: { type: 'number', example: 22.4988 },
+                        longitude: { type: 'number', example: 88.3712 }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        responses: {
+          201: {
+            description: 'Contribution accepted and awaiting review',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/RouteSubmission' } } }
+          },
+          400: { description: 'Validation error (malformed coordinates, out of service area, etc.)' },
+          409: { description: 'Duplicate route corridor detected' },
+          429: { description: 'Rate limit exceeded' }
+        }
+      }
+    },
+    '/admin/contributions': {
+      get: {
+        tags: ['Admin Contributions'],
+        summary: 'List and filter community route contributions',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'status', in: 'query', schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'all'] }, example: 'pending' },
+          { name: 'page', in: 'query', schema: { type: 'integer', default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } },
+          { name: 'search', in: 'query', schema: { type: 'string' } }
+        ],
+        responses: { 200: { description: 'List of submissions with breakdown counts' } }
+      }
+    },
+    '/admin/contributions/{id}': {
+      get: {
+        tags: ['Admin Contributions'],
+        summary: 'Get details of a specific route submission',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        responses: { 200: { description: 'Full submission details with route coordinates' } }
+      }
+    },
+    '/admin/contributions/{id}/approve': {
+      post: {
+        tags: ['Admin Contributions'],
+        summary: 'Approve and publish route contribution to production catalog',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  notes: { type: 'string', example: 'Verified against Kolkata municipal stand permits.' }
+                }
+              }
+            }
+          }
+        },
+        responses: { 200: { description: 'Submission approved and published to production routes' } }
+      }
+    },
+    '/admin/contributions/{id}/reject': {
+      post: {
+        tags: ['Admin Contributions'],
+        summary: 'Reject a route contribution with verification notes',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  reason: { type: 'string', example: 'Duplicate corridor with existing metro corridor.' }
+                }
+              }
+            }
+          }
+        },
+        responses: { 200: { description: 'Submission marked as rejected' } }
       }
     }
   }

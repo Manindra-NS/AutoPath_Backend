@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import * as adminController from '../controllers/adminController.js';
+import * as contributionController from '../controllers/contributionController.js';
 import { requireAdminAuth } from '../middleware/authMiddleware.js';
 import { validateLogin, validateRegister } from '../validators/adminValidator.js';
 import { validateCreateRoute, validatePointsPayload } from '../validators/routeValidator.js';
@@ -32,6 +33,12 @@ router.delete('/routes/:id/points/:pointId', adminController.deletePoint);
 router.post('/stops', validateStopPayload, adminController.createStop);
 router.put('/stops/:id', adminController.updateStop);
 router.delete('/stops/:id', adminController.deleteStop);
+
+// --- Community Contribution Management ---
+router.get('/contributions', contributionController.getContributions);
+router.get('/contributions/:id', contributionController.getContributionById);
+router.post('/contributions/:id/approve', contributionController.approveContribution);
+router.post('/contributions/:id/reject', contributionController.rejectContribution);
 
 export default router;
 

@@ -1,3 +1,4 @@
+// AutoPath Express Server
 import app from './app.js';
 import { config } from './config/environment.js';
 import { checkConnection, closePool } from './config/database.js';
@@ -10,6 +11,9 @@ async function startServer() {
       console.log('⚡ [AutoPath] Operating with in-memory PostgreSQL engine (pg-mem).');
     } else {
       console.log('✅ [AutoPath] Connected to PostgreSQL database successfully.');
+      // Ensure initial administrator exists in production database
+      const { ensureDefaultAdmin } = await import('./services/adminService.js');
+      await ensureDefaultAdmin();
     }
 
     const server = app.listen(config.port, () => {
