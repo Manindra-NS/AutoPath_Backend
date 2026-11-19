@@ -152,26 +152,75 @@ export function validateContribution(req, res, next) {
       throw new ApiError('route_points must be an array of ordered coordinates.', 400);
     }
 
+    // Direction & Bidirectional Parsing
+    const rawDirection = req.body.direction;
+    const rawBidirectional = req.body.is_bidirectional ?? req.body.isBidirectional;
+    let isBidirectional = true;
+    let direction = 'bidirectional';
+
+    if (rawDirection !== undefined && rawDirection !== null && rawDirection !== '') {
+      const dirStr = String(rawDirection).trim().toLowerCase();
+      if (['one_way', 'one-way', 'oneway', 'single'].includes(dirStr)) {
+        isBidirectional = false;
+        direction = 'one_way';
+      } else if (['bidirectional', 'both_ways', 'both-ways', 'bothways', 'two_way', 'two-way'].includes(dirStr)) {
+        isBidirectional = true;
+        direction = 'bidirectional';
+      } else {
+        throw new ApiError(`Invalid route direction '${rawDirection}'. Supported options: 'one_way' (One-way) or 'bidirectional' (Both ways).`, 400);
+      }
+    } else if (rawBidirectional !== undefined && rawBidirectional !== null) {
+      isBidirectional = Boolean(rawBidirectional);
+      direction = isBidirectional ? 'bidirectional' : 'one_way';
+    }
+
     // Parse all raw points
     const parsedPoints = rawPoints.map((pt, idx) => {
       let lat, lng, seq;
+      let isIntermediate = false;
+      let stopName = null;
+
       if (Array.isArray(pt) && pt.length >= 2) {
         lat = pt[0];
         lng = pt[1];
         seq = pt[2] || (idx + 1);
+        isIntermediate = Boolean(pt[3]);
+        stopName = pt[4] ? String(pt[4]).trim() : null;
       } else if (typeof pt === 'object' && pt !== null) {
         lat = pt.latitude ?? pt.lat;
         lng = pt.longitude ?? pt.lng ?? pt.lon;
         seq = pt.sequence ?? pt.sequence_number ?? (idx + 1);
+        isIntermediate = Boolean(
+          pt.is_intermediate_stoppage ??
+          pt.isIntermediateStoppage ??
+          pt.is_stoppage ??
+          pt.isStoppage ??
+          false
+        );
+        const nameCandidate = (
+          pt.stoppage_name ||
+          pt.stoppageName ||
+          pt.stop_name ||
+          pt.stopName ||
+          pt.name ||
+          ''
+        ).trim();
+        stopName = nameCandidate || null;
       } else {
         throw new ApiError(`Route point at index ${idx} is malformed.`, 400);
+      }
+
+      if (isIntermediate && !stopName) {
+        throw new ApiError(`Route point #${seq}: Stoppage name is required when marking a point as an intermediate stoppage.`, 400);
       }
 
       const coord = validateCoordinateInServiceArea(lat, lng, `Route point #${seq}`);
       return {
         sequence: Number(seq),
         latitude: coord.latitude,
-        longitude: coord.longitude
+        longitude: coord.longitude,
+        is_intermediate_stoppage: Boolean(isIntermediate),
+        stoppage_name: isIntermediate ? stopName : null
       };
     });
 
@@ -181,8 +230,8 @@ export function validateContribution(req, res, next) {
     if (parsedPoints.length === 0) {
       // Direct 2-point route
       fullPoints = [
-        { sequence: 1, latitude: startCoord.latitude, longitude: startCoord.longitude },
-        { sequence: 2, latitude: endCoord.latitude, longitude: endCoord.longitude }
+        { sequence: 1, latitude: startCoord.latitude, longitude: startCoord.longitude, is_intermediate_stoppage: false, stoppage_name: null },
+        { sequence: 2, latitude: endCoord.latitude, longitude: endCoord.longitude, is_intermediate_stoppage: false, stoppage_name: null }
       ];
     } else {
       // Check if first parsed point is the start coordinate
@@ -205,22 +254,39 @@ export function validateContribution(req, res, next) {
 
       // Prepend start coordinate if not already present as first point
       if (firstDist > 0.01) { // > 10 meters
-        normalized.push({ latitude: startCoord.latitude, longitude: startCoord.longitude });
+        normalized.push({
+          latitude: startCoord.latitude,
+          longitude: startCoord.longitude,
+          is_intermediate_stoppage: false,
+          stoppage_name: null
+        });
       }
 
       parsedPoints.forEach(p => {
-        normalized.push({ latitude: p.latitude, longitude: p.longitude });
+        normalized.push({
+          latitude: p.latitude,
+          longitude: p.longitude,
+          is_intermediate_stoppage: Boolean(p.is_intermediate_stoppage),
+          stoppage_name: p.stoppage_name || null
+        });
       });
 
       // Append end coordinate if not already present as last point
       if (lastDist > 0.01) { // > 10 meters
-        normalized.push({ latitude: endCoord.latitude, longitude: endCoord.longitude });
+        normalized.push({
+          latitude: endCoord.latitude,
+          longitude: endCoord.longitude,
+          is_intermediate_stoppage: false,
+          stoppage_name: null
+        });
       }
 
       fullPoints = normalized.map((p, idx) => ({
         sequence: idx + 1,
         latitude: p.latitude,
-        longitude: p.longitude
+        longitude: p.longitude,
+        is_intermediate_stoppage: Boolean(p.is_intermediate_stoppage),
+        stoppage_name: p.stoppage_name || null
       }));
     }
 
@@ -284,6 +350,21 @@ export function validateContribution(req, res, next) {
     const desc = (description || '').trim();
     const subBy = (submitted_by || submittedBy || '').trim() || null;
 
+    // Extract intermediate stops from points where is_intermediate_stoppage is true
+    const intermediateStopsFromPoints = fullPoints
+      .filter(p => p.is_intermediate_stoppage && p.stoppage_name)
+      .map((p, idx) => ({
+        order: idx + 1,
+        name: p.stoppage_name,
+        latitude: p.latitude,
+        longitude: p.longitude,
+        isStand: false
+      }));
+
+    const finalStops = (Array.isArray(stops) && stops.length > 0)
+      ? stops
+      : intermediateStopsFromPoints;
+
     req.validatedContribution = {
       start_name: sName,
       end_name: eName,
@@ -297,7 +378,9 @@ export function validateContribution(req, res, next) {
       estimated_fare: estFare || null,
       distance_km: parseFloat(totalDistanceKm.toFixed(2)),
       submitted_by: subBy,
-      stops: Array.isArray(stops) ? stops : []
+      stops: finalStops,
+      is_bidirectional: isBidirectional,
+      direction: direction
     };
 
     next();

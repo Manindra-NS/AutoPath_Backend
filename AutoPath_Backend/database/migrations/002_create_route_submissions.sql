@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS route_submissions (
     estimated_fare VARCHAR(100),
     distance_km NUMERIC(6, 2) DEFAULT 0.00,
     submitted_by VARCHAR(255),
+    is_bidirectional BOOLEAN DEFAULT TRUE,
+    direction VARCHAR(50) DEFAULT 'bidirectional',
     status VARCHAR(50) DEFAULT 'pending' NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
     verification_notes TEXT,
     approved_route_id VARCHAR(64) REFERENCES routes(id) ON DELETE SET NULL,
@@ -38,6 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_route_submissions_reviewed_by ON route_submission
 ALTER TABLE route_submissions ENABLE ROW LEVEL SECURITY;
 
 -- Allow public and authenticated users to submit new pending routes
+DROP POLICY IF EXISTS "Allow public submissions" ON route_submissions;
 CREATE POLICY "Allow public submissions"
     ON route_submissions
     FOR INSERT
@@ -49,6 +52,7 @@ CREATE POLICY "Allow public submissions"
     );
 
 -- Allow reading public submissions (pending or approved)
+DROP POLICY IF EXISTS "Allow read submissions" ON route_submissions;
 CREATE POLICY "Allow read submissions"
     ON route_submissions
     FOR SELECT
@@ -56,12 +60,14 @@ CREATE POLICY "Allow read submissions"
     USING (true);
 
 -- Restrict updates and deletions: only backend service_role can update or delete
+DROP POLICY IF EXISTS "Restrict update to service role" ON route_submissions;
 CREATE POLICY "Restrict update to service role"
     ON route_submissions
     FOR UPDATE
     TO service_role
     USING (true);
 
+DROP POLICY IF EXISTS "Restrict delete to service role" ON route_submissions;
 CREATE POLICY "Restrict delete to service role"
     ON route_submissions
     FOR DELETE

@@ -86,7 +86,7 @@ export async function runSeeds() {
           fare_range, fare_fixed, govt_share_fare, fare_type,
           distance, distance_km, est_travel, est_travel_min,
           queue_freq, is_direct, is_recommended, route_type,
-          category, status, notes, is_active
+          category, status, notes, is_active, is_bidirectional
         ) VALUES (
           $1, $2, $3, $4, $5,
           $6, $7, $8,
@@ -94,7 +94,7 @@ export async function runSeeds() {
           $11, $12, $13, $14,
           $15, $16, $17, $18,
           $19, $20, $21, $22,
-          $23, $24, $25, $26
+          $23, $24, $25, $26, $27
         )
         ON CONFLICT (id) DO UPDATE SET
           route_name = EXCLUDED.route_name,
@@ -103,7 +103,8 @@ export async function runSeeds() {
           distance = EXCLUDED.distance,
           distance_km = EXCLUDED.distance_km,
           fare_fixed = EXCLUDED.fare_fixed,
-          is_active = TRUE
+          is_active = TRUE,
+          is_bidirectional = EXCLUDED.is_bidirectional
       `, [
         route.id,
         route.code || 'AK-AUTO',
@@ -130,7 +131,8 @@ export async function runSeeds() {
         route.category || '',
         route.status || 'Active Queue Now',
         route.notes || '',
-        true
+        true,
+        route.isBidirectional !== undefined ? Boolean(route.isBidirectional) : true
       ]);
 
       // Seed exact intermediate road coordinates

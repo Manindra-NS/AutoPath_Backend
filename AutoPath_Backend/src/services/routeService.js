@@ -120,6 +120,11 @@ export function formatFullRoute(routeRow, pointsRows = [], stopsRows = []) {
     queueFreq: routeRow.queue_freq || '2-4 min',
     isDirect: Boolean(routeRow.is_direct),
     isRecommended: Boolean(routeRow.is_recommended),
+    isBidirectional: routeRow.is_bidirectional !== undefined ? Boolean(routeRow.is_bidirectional) : true,
+    is_bidirectional: routeRow.is_bidirectional !== undefined ? Boolean(routeRow.is_bidirectional) : true,
+    direction: 'forward',
+    isReverse: false,
+    canonicalRouteId: routeRow.id,
     routeType: routeRow.route_type || 'direct',
     category: routeRow.category || '',
     status: routeRow.status || 'Active Queue Now',
@@ -131,9 +136,96 @@ export function formatFullRoute(routeRow, pointsRows = [], stopsRows = []) {
 }
 
 /**
- * Retrieves all active routes.
+ * Creates the exact reverse directional journey from a canonical route.
+ * Reverses:
+ * - Start & destination stops
+ * - Intermediate coordinates (pathCoordinates, roadGeometry, GeoJSON LineString)
+ * - Passenger stoppages order
+ * - Name and title conventions
  */
-export async function getAllRoutes() {
+export function createReverseRoute(forwardRoute) {
+  if (!forwardRoute || !forwardRoute.isBidirectional) {
+    return null;
+  }
+
+  const src = forwardRoute.startStop;
+  const dest = forwardRoute.destinationStop;
+
+  // Generate reversed route name
+  let revName = `${dest.name} – ${src.name}`;
+  if (forwardRoute.name.includes(' ⇄ ')) {
+    revName = `${dest.name} ⇄ ${src.name}`;
+  } else if (forwardRoute.name.includes(' <-> ')) {
+    revName = `${dest.name} <-> ${src.name}`;
+  }
+
+  let revBengaliName = `${dest.bengaliName || dest.name} – ${src.bengaliName || src.name}`;
+  if (forwardRoute.bengaliName && forwardRoute.bengaliName.includes(' ⇄ ')) {
+    revBengaliName = `${dest.bengaliName || dest.name} ⇄ ${src.bengaliName || src.name}`;
+  }
+
+  // Reverse path coordinates (Leaflet [lat, lng])
+  const revPathCoordinates = [...(forwardRoute.pathCoordinates || [])].reverse();
+
+  // Reverse GeoJSON coordinates [lng, lat]
+  const revGeoJsonCoordinates = revPathCoordinates.map(([lat, lng]) => [lng, lat]);
+
+  // Reverse intermediate coordinate points
+  const revIntermediatePoints = [...(forwardRoute.intermediate_points || [])].reverse().map((p, idx) => ({
+    ...p,
+    sequence: idx + 1,
+    sequence_number: idx + 1
+  }));
+
+  // Reverse passenger boarding stops in exact reverse order
+  const revStops = [...(forwardRoute.stops || [])].reverse().map((s, idx) => ({
+    ...s,
+    order: idx + 1
+  }));
+
+  const revIntermediateStops = revStops.filter(s => !s.isStand);
+
+  return {
+    ...forwardRoute,
+    id: `${forwardRoute.id}-reverse`,
+    routeId: `${forwardRoute.id}-reverse`,
+    canonicalRouteId: forwardRoute.id,
+    code: forwardRoute.code ? `${forwardRoute.code}-R` : 'AK-AUTO-R',
+    codeAlt: forwardRoute.codeAlt ? `${forwardRoute.codeAlt}-R` : '',
+    name: revName,
+    routeName: revName,
+    subtitle: forwardRoute.subtitle ? `Return via ${dest.name} & ${src.name}` : '',
+    bengaliName: revBengaliName,
+    bengaliSubtitle: '',
+    originStandId: dest.id,
+    destinationStandId: src.id,
+    startStop: dest,
+    destinationStop: src,
+    source: dest,
+    destination: src,
+    stops: revStops,
+    intermediateStops: revIntermediateStops,
+    intermediate_points: revIntermediatePoints,
+    intermediatePoints: revIntermediatePoints,
+    pathCoordinates: revPathCoordinates,
+    roadGeometry: revPathCoordinates,
+    geometry: {
+      type: 'LineString',
+      coordinates: revGeoJsonCoordinates
+    },
+    direction: 'reverse',
+    isReverse: true,
+    isBidirectional: true,
+    is_bidirectional: true
+  };
+}
+
+/**
+ * Retrieves all active routes.
+ * Automatically exposes both directional journeys for bidirectional corridors
+ * with reversed coordinates and reverse stoppage order.
+ */
+export async function getAllRoutes(options = {}) {
   const sql = `
     SELECT 
       r.*,
@@ -152,13 +244,15 @@ export async function getAllRoutes() {
     FROM routes r
     JOIN stops src ON r.source_stop_id = src.id
     JOIN stops dest ON r.destination_stop_id = dest.id
-    WHERE r.is_active = TRUE
+    WHERE r.is_active = TRUE AND src.is_active = TRUE AND dest.is_active = TRUE
     ORDER BY r.route_name ASC
   `;
   const result = await query(sql);
 
   const routeIds = result.rows.map(r => r.id);
   let pointsByRoute = {};
+  let stopsByRoute = {};
+
   if (routeIds.length > 0) {
     const pointsRes = await query(`
       SELECT route_id, id, sequence_number, latitude, longitude
@@ -173,53 +267,124 @@ export async function getAllRoutes() {
       }
       pointsByRoute[p.route_id].push(p);
     });
+
+    const stopsRes = await query(`
+      SELECT *
+      FROM route_stops
+      WHERE route_id = ANY($1)
+      ORDER BY route_id, order_index ASC
+    `, [routeIds]);
+
+    stopsRes.rows.forEach(s => {
+      if (!stopsByRoute[s.route_id]) {
+        stopsByRoute[s.route_id] = [];
+      }
+      stopsByRoute[s.route_id].push(s);
+    });
   }
 
-  return result.rows.map(row => {
+  const allJourneys = [];
+  for (const row of result.rows) {
     const points = pointsByRoute[row.id] || [];
-    return formatFullRoute(row, points, []);
-  });
+    const stops = stopsByRoute[row.id] || [];
+    const forward = formatFullRoute(row, points, stops);
+    allJourneys.push(forward);
+
+    // If route operates both ways, also expose the reverse journey
+    if (options.canonicalOnly !== true && forward.isBidirectional) {
+      const reverse = createReverseRoute(forward);
+      if (reverse) {
+        allJourneys.push(reverse);
+      }
+    }
+  }
+
+  return allJourneys;
 }
 
 /**
  * Searches routes matching from/to query parameters.
+ * Supports both forward and reverse directions along bidirectional corridors,
+ * as well as boarding/alighting at intermediate passenger stops.
  */
 export async function searchRoutes(from = '', to = '', options = {}) {
   const fromClean = from.trim().toLowerCase();
   const toClean = to.trim().toLowerCase();
 
-  const allRoutes = await getAllRoutes();
+  const allRoutes = await getAllRoutes(options);
 
   if (!fromClean && !toClean) {
     return allRoutes;
   }
 
   return allRoutes.filter(route => {
-    const originMatch = !fromClean || 
-      route.name.toLowerCase().includes(fromClean) ||
-      route.bengaliName.includes(fromClean) ||
-      route.originStandId.toLowerCase().includes(fromClean) ||
-      route.startStop.name.toLowerCase().includes(fromClean);
+    let originIndex = -1;
+    if (!fromClean) {
+      originIndex = 0;
+    } else {
+      if (
+        route.startStop.name.toLowerCase().includes(fromClean) ||
+        (route.startStop.bengaliName && route.startStop.bengaliName.includes(fromClean)) ||
+        route.originStandId.toLowerCase().includes(fromClean)
+      ) {
+        originIndex = 0;
+      } else {
+        // Search intermediate stops (excluding the last stop, as a passenger cannot depart from end)
+        originIndex = route.stops.slice(0, -1).findIndex(s =>
+          s.name.toLowerCase().includes(fromClean) ||
+          (s.bengaliName && s.bengaliName.includes(fromClean)) ||
+          s.id.toLowerCase().includes(fromClean)
+        );
+      }
+    }
 
-    const destMatch = !toClean || 
-      route.name.toLowerCase().includes(toClean) ||
-      route.bengaliName.includes(toClean) ||
-      route.destinationStandId.toLowerCase().includes(toClean) ||
-      route.destinationStop.name.toLowerCase().includes(toClean) ||
-      route.stops.some(s => s.name.toLowerCase().includes(toClean) || (s.bengaliName && s.bengaliName.includes(toClean)));
+    if (originIndex === -1) return false;
 
-    return originMatch && destMatch;
+    let destIndex = -1;
+    if (!toClean) {
+      destIndex = route.stops.length - 1;
+    } else {
+      if (
+        route.destinationStop.name.toLowerCase().includes(toClean) ||
+        (route.destinationStop.bengaliName && route.destinationStop.bengaliName.includes(toClean)) ||
+        route.destinationStandId.toLowerCase().includes(toClean)
+      ) {
+        destIndex = route.stops.length - 1;
+      } else {
+        destIndex = route.stops.findIndex((s, idx) =>
+          idx > originIndex && (
+            s.name.toLowerCase().includes(toClean) ||
+            (s.bengaliName && s.bengaliName.includes(toClean)) ||
+            s.id.toLowerCase().includes(toClean)
+          )
+        );
+      }
+    }
+
+    return destIndex !== -1 && destIndex > originIndex;
   });
 }
 
 /**
  * Retrieves a single route by ID with complete ordered points and stops.
+ * Transparently resolves `-reverse` journeys for bidirectional routes.
  * Optionally accepts a client for queries inside managed transactions.
+ * requireActive defaults to true for public APIs; pass false for administrative management.
  */
-export async function getRouteById(id, dbClient = null) {
+export async function getRouteById(id, dbClient = null, requireActive = true) {
+  // Check if requesting the reverse journey of a canonical route
+  if (typeof id === 'string' && id.endsWith('-reverse')) {
+    const canonicalId = id.replace(/-reverse$/, '');
+    const forward = await getRouteById(canonicalId, dbClient, requireActive);
+    if (!forward.isBidirectional) {
+      throw new ApiError(`Route '${canonicalId}' is a one-way corridor and does not operate in reverse.`, 404);
+    }
+    return createReverseRoute(forward);
+  }
+
   const runner = dbClient || { query: (text, params) => query(text, params) };
 
-  const routeSql = `
+  let routeSql = `
     SELECT 
       r.*,
       src.stop_name as source_name,
@@ -237,8 +402,13 @@ export async function getRouteById(id, dbClient = null) {
     FROM routes r
     JOIN stops src ON r.source_stop_id = src.id
     JOIN stops dest ON r.destination_stop_id = dest.id
-    WHERE r.id = $1 AND r.is_active = TRUE
+    WHERE r.id = $1
   `;
+
+  if (requireActive) {
+    routeSql += ' AND r.is_active = TRUE AND src.is_active = TRUE AND dest.is_active = TRUE';
+  }
+
   const routeResult = await runner.query(routeSql, [id]);
 
   if (routeResult.rows.length === 0) {

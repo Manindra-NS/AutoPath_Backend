@@ -3,6 +3,7 @@ import { query, transaction } from '../config/database.js';
 import { ApiError } from '../middleware/errorMiddleware.js';
 import { calculateHaversineDistance } from '../validators/contributionValidator.js';
 import { getRouteById } from './routeService.js';
+import { logAdminActivity } from './auditService.js';
 
 /**
  * Normalizes a text string into a URL-friendly slug.
@@ -21,8 +22,9 @@ function slugify(text) {
 
 /**
  * Finds an existing stop or creates a new one inside a transaction.
+ * Reuses existing stops by exact name or geographic proximity (< 100 meters).
  */
-async function findOrCreateStop(client, name, lat, lng) {
+async function findOrCreateStop(client, name, lat, lng, isStand = true) {
   // 1. Try exact or case-insensitive name match
   const nameRes = await client.query(
     'SELECT * FROM stops WHERE LOWER(stop_name) = LOWER($1) AND is_active = TRUE LIMIT 1',
@@ -59,7 +61,7 @@ async function findOrCreateStop(client, name, lat, lng) {
     ) VALUES (
       $1, $2, $3, $4, $5,
       $6, $7, $8, $9,
-      $10, TRUE, TRUE
+      $10, $11, TRUE
     )
     RETURNING *
   `;
@@ -70,11 +72,12 @@ async function findOrCreateStop(client, name, lat, lng) {
     name, // Bengali name fallback
     lat,
     lng,
-    'Community Contributed Terminal',
+    isStand ? 'Community Contributed Terminal' : 'Community Intermediate Passenger Stoppage',
     '06:00 AM – 10:30 PM',
-    'Standard Auto Stand',
+    isStand ? 'Standard Auto Stand' : 'Intermediate Passenger Stop',
     'Community Regulated',
-    'COMMUNITY CONTRIBUTED'
+    isStand ? 'COMMUNITY CONTRIBUTED' : 'INTERMEDIATE STOP',
+    Boolean(isStand)
   ]);
 
   return newStop.rows[0];
@@ -98,7 +101,9 @@ export async function createContribution(validatedData, clientMeta = {}) {
     estimated_fare,
     distance_km,
     submitted_by,
-    stops
+    stops,
+    is_bidirectional,
+    direction
   } = validatedData;
 
   // 1. Check for duplicate pending submissions
@@ -165,8 +170,13 @@ export async function createContribution(validatedData, clientMeta = {}) {
   // 3. Save into route_submissions table
   const submissionId = crypto.randomUUID();
 
+  const isBidirectionalVal = is_bidirectional !== undefined ? Boolean(is_bidirectional) : (direction !== 'one_way');
+  const directionVal = direction || (isBidirectionalVal ? 'bidirectional' : 'one_way');
+
   const metadata = {
     stops: stops || [],
+    is_bidirectional: isBidirectionalVal,
+    direction: directionVal,
     client_ip: clientMeta.ip || null,
     user_agent: clientMeta.userAgent || null,
     submitted_at: new Date().toISOString()
@@ -177,14 +187,14 @@ export async function createContribution(validatedData, clientMeta = {}) {
       id, start_name, end_name, start_latitude, start_longitude,
       end_latitude, end_longitude, route_points, description,
       route_name, estimated_fare, distance_km, submitted_by,
-      status, metadata
+      status, is_bidirectional, direction, metadata
     ) VALUES (
       $1, $2, $3, $4, $5,
       $6, $7, $8, $9,
       $10, $11, $12, $13,
-      'pending', $14
+      'pending', $14, $15, $16
     )
-    RETURNING id, start_name, end_name, route_name, status, distance_km, created_at
+    RETURNING id, start_name, end_name, route_name, status, is_bidirectional, direction, distance_km, created_at
   `;
 
   const result = await query(insertSql, [
@@ -201,6 +211,8 @@ export async function createContribution(validatedData, clientMeta = {}) {
     estimated_fare,
     distance_km,
     submitted_by,
+    isBidirectionalVal,
+    directionVal,
     JSON.stringify(metadata)
   ]);
 
@@ -213,6 +225,8 @@ export async function createContribution(validatedData, clientMeta = {}) {
     end_name: row.end_name,
     route_name: row.route_name,
     status: row.status,
+    is_bidirectional: Boolean(row.is_bidirectional ?? isBidirectionalVal),
+    direction: row.direction || directionVal,
     distance_km: parseFloat(row.distance_km),
     created_at: row.created_at
   };
@@ -371,6 +385,8 @@ export async function getContributionById(id) {
     estimated_fare: row.estimated_fare,
     distance_km: parseFloat(row.distance_km || 0),
     submitted_by: row.submitted_by,
+    is_bidirectional: row.is_bidirectional !== undefined ? Boolean(row.is_bidirectional) : (row.direction ? row.direction !== 'one_way' : true),
+    direction: row.direction || (row.is_bidirectional === false ? 'one_way' : 'bidirectional'),
     status: row.status,
     verification_notes: row.verification_notes,
     approved_route_id: row.approved_route_id,
@@ -386,16 +402,80 @@ export async function getContributionById(id) {
 }
 
 /**
+ * Updates a pending contribution prior to administrative approval.
+ */
+export async function updateContribution(id, updateData, admin = null, req = null) {
+  const subRes = await query('SELECT * FROM route_submissions WHERE id = $1', [id]);
+  if (subRes.rows.length === 0) {
+    throw new ApiError(`Route submission with ID '${id}' not found.`, 404);
+  }
+
+  const sub = subRes.rows[0];
+  if (sub.status !== 'pending') {
+    throw new ApiError(`Cannot edit submission '${id}' because it has already been reviewed with status '${sub.status}'.`, 400);
+  }
+
+  const startName = updateData.start_name || sub.start_name;
+  const endName = updateData.end_name || sub.end_name;
+  const startLat = updateData.start_latitude !== undefined ? parseFloat(updateData.start_latitude) : sub.start_latitude;
+  const startLng = updateData.start_longitude !== undefined ? parseFloat(updateData.start_longitude) : sub.start_longitude;
+  const endLat = updateData.end_latitude !== undefined ? parseFloat(updateData.end_latitude) : sub.end_latitude;
+  const endLng = updateData.end_longitude !== undefined ? parseFloat(updateData.end_longitude) : sub.end_longitude;
+  const routeName = updateData.route_name !== undefined ? updateData.route_name : sub.route_name;
+  const description = updateData.description !== undefined ? updateData.description : sub.description;
+  const estimatedFare = updateData.estimated_fare !== undefined ? updateData.estimated_fare : sub.estimated_fare;
+  const distanceKm = updateData.distance_km !== undefined ? parseFloat(updateData.distance_km) : sub.distance_km;
+  const routePoints = updateData.route_points ? (typeof updateData.route_points === 'string' ? updateData.route_points : JSON.stringify(updateData.route_points)) : (typeof sub.route_points === 'string' ? sub.route_points : JSON.stringify(sub.route_points));
+  const metadata = updateData.metadata ? (typeof updateData.metadata === 'string' ? updateData.metadata : JSON.stringify(updateData.metadata)) : (typeof sub.metadata === 'string' ? sub.metadata : JSON.stringify(sub.metadata));
+
+  const updateSql = `
+    UPDATE route_submissions SET
+      start_name = $1,
+      end_name = $2,
+      start_latitude = $3,
+      start_longitude = $4,
+      end_latitude = $5,
+      end_longitude = $6,
+      route_name = $7,
+      description = $8,
+      estimated_fare = $9,
+      distance_km = $10,
+      route_points = $11,
+      metadata = $12
+    WHERE id = $13
+    RETURNING *
+  `;
+
+  await query(updateSql, [
+    startName, endName, startLat, startLng, endLat, endLng,
+    routeName, description, estimatedFare, distanceKm,
+    routePoints, metadata, id
+  ]);
+
+  await logAdminActivity({
+    adminId: admin?.id,
+    adminUsername: admin?.username,
+    action: 'CONTRIBUTION_UPDATE',
+    entityType: 'contribution',
+    entityId: id,
+    details: { updatedFields: Object.keys(updateData) },
+    req
+  });
+
+  return getContributionById(id);
+}
+
+/**
  * Approves a contribution and transactionally publishes it into production route tables.
  * 1. Checks submission state (prevents double approval).
  * 2. Resolves or creates stops.
- * 3. Inserts into routes table.
+ * 3. Inserts or updates routes table.
  * 4. Inserts ordered coordinates into route_points.
  * 5. Creates route_stops.
  * 6. Updates submission to status='approved'.
  * 7. Commits or rolls back completely.
  */
-export async function approveContribution(id, adminId, verificationNotes = '') {
+export async function approveContribution(id, adminId, verificationNotes = '', req = null) {
   let createdRouteId = null;
   let updatedSubmission = null;
 
@@ -435,14 +515,28 @@ export async function approveContribution(id, adminId, verificationNotes = '') {
     const sourceStop = await findOrCreateStop(client, sub.start_name, startLat, startLng);
     const destStop = await findOrCreateStop(client, sub.end_name, endLat, endLng);
 
-    // 4. Generate unique route ID
-    const baseSlug = `${sourceStop.id}-${destStop.id}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    let routeId = baseSlug;
+    // 4. Determine route ID: check if this modifies an existing route or is brand new
+    let routeId = null;
+    let isModification = false;
+    const targetRouteId = sub.metadata?.target_route_id;
 
-    // Check collision on route id
-    const checkRoute = await client.query('SELECT id FROM routes WHERE id = $1', [routeId]);
-    if (checkRoute.rows.length > 0) {
-      routeId = `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`;
+    if (targetRouteId) {
+      const targetCheck = await client.query('SELECT id FROM routes WHERE id = $1', [targetRouteId]);
+      if (targetCheck.rows.length > 0) {
+        routeId = targetRouteId;
+        isModification = true;
+      }
+    }
+
+    if (!routeId) {
+      const baseSlug = `${sourceStop.id}-${destStop.id}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      routeId = baseSlug;
+
+      // Check collision on route id
+      const checkRoute = await client.query('SELECT id FROM routes WHERE id = $1', [routeId]);
+      if (checkRoute.rows.length > 0) {
+        routeId = `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`;
+      }
     }
 
     // 5. Calculate travel and fare metrics
@@ -468,59 +562,87 @@ export async function approveContribution(id, adminId, verificationNotes = '') {
     }
 
     const routeName = sub.route_name || `${sub.start_name} – ${sub.end_name}`;
+    const isBidirectional = sub.is_bidirectional !== undefined
+      ? Boolean(sub.is_bidirectional)
+      : (sub.direction ? sub.direction !== 'one_way' : true);
 
-    // 6. Insert approved route into routes table
-    const insertRouteSql = `
-      INSERT INTO routes (
-        id, route_code, route_code_alt, route_name, subtitle,
-        bengali_name, bengali_subtitle, hindi_name,
-        source_stop_id, destination_stop_id,
-        fare_range, fare_fixed, govt_share_fare, fare_type,
-        distance, distance_km, est_travel, est_travel_min,
-        queue_freq, is_direct, is_recommended, route_type,
-        category, status, notes, description, is_active
-      ) VALUES (
-        $1, $2, $3, $4, $5,
-        $6, $7, $8,
-        $9, $10,
-        $11, $12, $13, $14,
-        $15, $16, $17, $18,
-        $19, $20, $21, $22,
-        $23, $24, $25, $26, TRUE
-      )
-      RETURNING *
-    `;
+    // 6. Insert or Update route record
+    if (isModification) {
+      const updateRouteSql = `
+        UPDATE routes SET
+          route_name = $1,
+          fare_range = $2,
+          fare_fixed = $3,
+          distance = $4,
+          distance_km = $5,
+          est_travel = $6,
+          est_travel_min = $7,
+          description = $8,
+          is_active = TRUE,
+          is_bidirectional = $9,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $10
+      `;
+      await client.query(updateRouteSql, [
+        routeName, fareRange, fareFixed, distanceStr, distanceKm,
+        estTravel, estTravelMin, sub.description || '', isBidirectional, routeId
+      ]);
+      // Remove old route points and route stops
+      await client.query('DELETE FROM route_points WHERE route_id = $1', [routeId]);
+      await client.query('DELETE FROM route_stops WHERE route_id = $1', [routeId]);
+    } else {
+      const insertRouteSql = `
+        INSERT INTO routes (
+          id, route_code, route_code_alt, route_name, subtitle,
+          bengali_name, bengali_subtitle, hindi_name,
+          source_stop_id, destination_stop_id,
+          fare_range, fare_fixed, govt_share_fare, fare_type,
+          distance, distance_km, est_travel, est_travel_min,
+          queue_freq, is_direct, is_recommended, route_type,
+          category, status, notes, description, is_active, is_bidirectional
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8,
+          $9, $10,
+          $11, $12, $13, $14,
+          $15, $16, $17, $18,
+          $19, $20, $21, $22,
+          $23, $24, $25, $26, TRUE, $27
+        )
+      `;
 
-    await client.query(insertRouteSql, [
-      routeId,
-      'AK-COMMUNITY',
-      'COMMUNITY',
-      routeName,
-      `Via ${sub.start_name} & ${sub.end_name}`,
-      routeName,
-      '',
-      '',
-      sourceStop.id,
-      destStop.id,
-      fareRange,
-      fareFixed,
-      '',
-      'Per Seat Share',
-      distanceStr,
-      distanceKm,
-      estTravel,
-      estTravelMin,
-      '3-5 min',
-      true,
-      false,
-      'direct',
-      'Community Route',
-      'Active Queue Now',
-      sub.description || 'Community verified auto corridor',
-      sub.description || 'Community submitted auto route'
-    ]);
+      await client.query(insertRouteSql, [
+        routeId,
+        'AK-COMMUNITY',
+        'COMMUNITY',
+        routeName,
+        `Via ${sub.start_name} & ${sub.end_name}`,
+        routeName,
+        '',
+        '',
+        sourceStop.id,
+        destStop.id,
+        fareRange,
+        fareFixed,
+        '',
+        'Per Seat Share',
+        distanceStr,
+        distanceKm,
+        estTravel,
+        estTravelMin,
+        '3-5 min',
+        true,
+        false,
+        'direct',
+        'Community Route',
+        'Active Queue Now',
+        sub.description || 'Community verified auto corridor',
+        sub.description || 'Community submitted auto route',
+        isBidirectional
+      ]);
+    }
 
-    // 7. Insert ordered coordinate points into route_points
+    // 7. Insert ordered coordinate points into route_points (road geometry)
     for (let i = 0; i < points.length; i++) {
       const pt = points[i];
       const seq = i + 1; // Strict sequential sequence
@@ -539,34 +661,57 @@ export async function approveContribution(id, adminId, verificationNotes = '') {
       ) VALUES ($1, $2, $3, $4, 1, $5, $6, '0 km', 0.00, 'ORIGIN', 'Origin Stand', TRUE)
     `, [routeId, sourceStop.id, sourceStop.stop_name, sourceStop.bengali_name || sourceStop.stop_name, startLat, startLng]);
 
-    // Order 2..N: Intermediate stops if supplied in submission metadata
+    // Order 2..N: Extract intermediate passenger stoppages
+    // Geometry points without is_intermediate_stoppage remain in route_points only
     let orderIndex = 2;
+    const intermediateStopIds = [];
+
+    // Collect named intermediate points from route_points
+    const intermediatePoints = points.filter(p => Boolean(p.is_intermediate_stoppage) && Boolean(p.stoppage_name || p.name));
     const metaStops = sub.metadata?.stops || [];
-    if (Array.isArray(metaStops)) {
-      for (const s of metaStops) {
-        const sLat = s.latitude ?? s.lat;
-        const sLng = s.longitude ?? s.lng;
-        if (sLat && sLng) {
-          await client.query(`
-            INSERT INTO route_stops (
-              route_id, stop_id, stop_name, bengali_name, order_index,
-              latitude, longitude, distance, dist_km, badge, subtext, is_stand
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-          `, [
-            routeId,
-            s.id || null,
-            s.name || 'Intermediate Auto Stop',
-            s.bengaliName || s.name || '',
-            orderIndex++,
-            sLat,
-            sLng,
-            s.distance || '',
-            s.distKm || 0.0,
-            s.badge || null,
-            s.subtext || 'Intermediate Boarding',
-            Boolean(s.isStand)
-          ]);
-        }
+
+    const intermediateStopsToProcess = intermediatePoints.length > 0
+      ? intermediatePoints.map(p => ({
+          name: (p.stoppage_name || p.name).trim(),
+          lat: p.latitude,
+          lng: p.longitude,
+          isStand: false
+        }))
+      : (Array.isArray(metaStops) ? metaStops.map(s => ({
+          name: s.name || s.stop_name,
+          lat: s.latitude ?? s.lat,
+          lng: s.longitude ?? s.lng,
+          isStand: Boolean(s.isStand ?? s.is_stand)
+        })) : []);
+
+    for (const s of intermediateStopsToProcess) {
+      if (s.name && s.lat && s.lng) {
+        // Resolve or create stop in the stops registry
+        const intermediateStop = await findOrCreateStop(client, s.name, s.lat, s.lng, Boolean(s.isStand));
+        intermediateStopIds.push(intermediateStop.id);
+
+        const stopDistKm = calculateHaversineDistance(startLat, startLng, s.lat, s.lng);
+        const stopDistStr = `~${stopDistKm.toFixed(1)} km`;
+
+        await client.query(`
+          INSERT INTO route_stops (
+            route_id, stop_id, stop_name, bengali_name, order_index,
+            latitude, longitude, distance, dist_km, badge, subtext, is_stand
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        `, [
+          routeId,
+          intermediateStop.id,
+          intermediateStop.stop_name,
+          intermediateStop.bengali_name || intermediateStop.stop_name,
+          orderIndex++,
+          s.lat,
+          s.lng,
+          stopDistStr,
+          parseFloat(stopDistKm.toFixed(2)),
+          'STOP',
+          'Intermediate Stoppage',
+          Boolean(intermediateStop.is_stand)
+        ]);
       }
     }
 
@@ -602,6 +747,25 @@ export async function approveContribution(id, adminId, verificationNotes = '') {
     `;
     const updatedSubRes = await client.query(updateSubSql, [adminId, notes, routeId, id]);
 
+    // 10. Update active lines count for origin, destination, and all intermediate stops
+    const allAffectedStopIds = [...new Set([sourceStop.id, destStop.id, ...intermediateStopIds])];
+    for (const sId of allAffectedStopIds) {
+      const countRes = await client.query(`
+        SELECT COUNT(DISTINCT route_id) as cnt
+        FROM (
+          SELECT id AS route_id FROM routes WHERE is_active = TRUE AND (source_stop_id = $1 OR destination_stop_id = $1)
+          UNION ALL
+          SELECT rs.route_id FROM route_stops rs JOIN routes r ON rs.route_id = r.id WHERE r.is_active = TRUE AND rs.stop_id = $1
+        ) conns
+      `, [sId]);
+      const cnt = parseInt(countRes.rows[0]?.cnt || 0, 10);
+      await client.query(`
+        UPDATE stops
+        SET active_lines_count = $1, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+      `, [cnt, sId]);
+    }
+
     createdRouteId = routeId;
     updatedSubmission = updatedSubRes.rows[0];
   });
@@ -609,9 +773,19 @@ export async function approveContribution(id, adminId, verificationNotes = '') {
   // Fetch the full published route AFTER the transaction has successfully COMMITTED
   const publishedRoute = await getRouteById(createdRouteId);
 
+  await logAdminActivity({
+    adminId,
+    action: 'CONTRIBUTION_APPROVE',
+    entityType: 'contribution',
+    entityId: id,
+    details: { approvedRouteId: createdRouteId },
+    req
+  });
+
   return {
     submission: updatedSubmission,
-    published_route: publishedRoute
+    published_route: publishedRoute,
+    route: publishedRoute
   };
 }
 
@@ -619,7 +793,7 @@ export async function approveContribution(id, adminId, verificationNotes = '') {
  * Rejects a contribution (Admin only).
  * Records rejection reason without inserting into production tables.
  */
-export async function rejectContribution(id, adminId, reason = '') {
+export async function rejectContribution(id, adminId, reason = '', req = null) {
   // 1. Retrieve submission
   const subRes = await query('SELECT * FROM route_submissions WHERE id = $1', [id]);
   if (subRes.rows.length === 0) {
@@ -649,5 +823,15 @@ export async function rejectContribution(id, adminId, reason = '') {
   `;
 
   const result = await query(updateSql, [adminId, notes, id]);
+
+  await logAdminActivity({
+    adminId,
+    action: 'CONTRIBUTION_REJECT',
+    entityType: 'contribution',
+    entityId: id,
+    details: { reason: notes },
+    req
+  });
+
   return result.rows[0];
 }

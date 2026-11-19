@@ -137,31 +137,38 @@ export function validatePointsPayload(req, res, next) {
       if (Array.isArray(pt) && pt.length >= 2) {
         lat = pt[0];
         lng = pt[1];
-        seq = pt[2] || (idx + 1);
+        seq = pt[2] !== undefined ? pt[2] : null;
       } else if (typeof pt === 'object' && pt !== null) {
         lat = pt.latitude ?? pt.lat;
         lng = pt.longitude ?? pt.lng ?? pt.lon;
-        seq = pt.sequence_number ?? pt.sequence ?? (idx + 1);
+        seq = pt.sequence_number ?? pt.sequence ?? null;
       } else {
         throw new ApiError(`Point at index ${idx} is malformed.`, 400);
       }
 
-      validateCoordinate(lat, lng, `Point #${seq}`);
+      validateCoordinate(lat, lng, `Point #${seq || (idx + 1)}`);
 
-      if (seenSequences.has(seq)) {
-        throw new ApiError(`Duplicate sequence number detected: ${seq}.`, 400);
+      if (seq !== null && seq !== undefined) {
+        if (seenSequences.has(seq)) {
+          throw new ApiError(`Duplicate sequence number detected: ${seq}.`, 400);
+        }
+        seenSequences.add(seq);
       }
-      seenSequences.add(seq);
 
       return {
         id: pt.id || null,
-        sequence_number: Number(seq),
+        sequence_number: seq !== null && seq !== undefined ? Number(seq) : null,
         latitude: Number(lat),
         longitude: Number(lng)
       };
     });
 
-    validatedPoints.sort((a, b) => a.sequence_number - b.sequence_number);
+    // Sort by sequence number (nulls placed at end)
+    validatedPoints.sort((a, b) => {
+      if (a.sequence_number === null) return 1;
+      if (b.sequence_number === null) return -1;
+      return a.sequence_number - b.sequence_number;
+    });
     req.validatedPoints = validatedPoints;
     next();
   } catch (err) {

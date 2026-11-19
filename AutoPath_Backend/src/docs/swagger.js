@@ -155,7 +155,9 @@ and exact road-following polyline coordinates.
               properties: {
                 sequence: { type: 'integer', example: 1 },
                 latitude: { type: 'number', example: 22.4988 },
-                longitude: { type: 'number', example: 88.3712 }
+                longitude: { type: 'number', example: 88.3712 },
+                is_intermediate_stoppage: { type: 'boolean', example: true },
+                stoppage_name: { type: 'string', example: 'Prince Anwar Shah Crossing', nullable: true }
               }
             }
           },
@@ -164,6 +166,8 @@ and exact road-following polyline coordinates.
           estimated_fare: { type: 'string', example: '₹15 Fixed' },
           distance_km: { type: 'number', example: 3.45 },
           submitted_by: { type: 'string', example: 'commuter@autopath.kolkata.in' },
+          is_bidirectional: { type: 'boolean', example: true },
+          direction: { type: 'string', enum: ['one_way', 'bidirectional'], example: 'bidirectional' },
           status: { type: 'string', enum: ['pending', 'approved', 'rejected'], example: 'pending' },
           verification_notes: { type: 'string', nullable: true },
           approved_route_id: { type: 'string', nullable: true },
@@ -177,7 +181,8 @@ and exact road-following polyline coordinates.
     '/stops': {
       get: {
         tags: ['Stops & Stands'],
-        summary: 'List all active auto stands and stops',
+        summary: 'List all active auto stands and stops (orphan stoppages with 0 active routes are automatically excluded)',
+        description: 'Returns only active stoppages associated with at least one active auto route (starting, ending, or intermediate). Orphan stoppages are automatically excluded.',
         responses: {
           200: {
             description: 'List of active auto stands',
@@ -201,6 +206,7 @@ and exact road-following polyline coordinates.
       get: {
         tags: ['Stops & Stands'],
         summary: 'Get details for a specific auto stand',
+        description: 'Returns stop details if connected to at least one active route. Throws 404 for orphan stops on public endpoints.',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string' }, example: 'ruby-more' }
         ],
@@ -299,7 +305,7 @@ and exact road-following polyline coordinates.
     '/admin/auth/login': {
       post: {
         tags: ['Admin Auth'],
-        summary: 'Admin login for JWT authentication token',
+        summary: 'Admin login for JWT authentication token and HTTP-only cookie',
         requestBody: {
           required: true,
           content: {
@@ -316,12 +322,69 @@ and exact road-following polyline coordinates.
           }
         },
         responses: {
-          200: { description: 'Login successful with JWT token' },
+          200: { description: 'Login successful with JWT token and cookie' },
           401: { description: 'Invalid credentials' }
         }
       }
     },
+    '/admin/auth/logout': {
+      post: {
+        tags: ['Admin Auth'],
+        summary: 'Admin logout (clears session cookie)',
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: 'Logout successful' }
+        }
+      }
+    },
+    '/admin/auth/me': {
+      get: {
+        tags: ['Admin Auth'],
+        summary: 'Get authenticated administrator profile',
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: 'Current admin details' }
+        }
+      }
+    },
+    '/admin/dashboard/stats': {
+      get: {
+        tags: ['Admin Dashboard'],
+        summary: 'Fetch real-time administrative statistics',
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: 'Dashboard metrics for routes, contributions, and stops' }
+        }
+      }
+    },
+    '/admin/dashboard/recent-activity': {
+      get: {
+        tags: ['Admin Dashboard'],
+        summary: 'Fetch recent administrative audit activity',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } }
+        ],
+        responses: {
+          200: { description: 'Recent audit logs' }
+        }
+      }
+    },
     '/admin/routes': {
+      get: {
+        tags: ['Admin Routes'],
+        summary: 'List all routes (active and inactive) with pagination and search',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'status', in: 'query', schema: { type: 'string', enum: ['active', 'inactive', 'all'] }, example: 'all' },
+          { name: 'search', in: 'query', schema: { type: 'string' } },
+          { name: 'page', in: 'query', schema: { type: 'integer', default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } }
+        ],
+        responses: {
+          200: { description: 'Paginated routes' }
+        }
+      },
       post: {
         tags: ['Admin Routes'],
         summary: 'Create a new auto route with starting point, destination, and intermediate coordinates (Transactional)',
@@ -362,6 +425,13 @@ and exact road-following polyline coordinates.
       }
     },
     '/admin/routes/{id}': {
+      get: {
+        tags: ['Admin Routes'],
+        summary: 'Get single route with full details, points, and stops',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Full route details' } }
+      },
       put: {
         tags: ['Admin Routes'],
         summary: 'Update existing route metadata and endpoints',
@@ -378,6 +448,24 @@ and exact road-following polyline coordinates.
           { name: 'permanent', in: 'query', schema: { type: 'boolean', default: false } }
         ],
         responses: { 200: { description: 'Route deactivated or deleted' } }
+      }
+    },
+    '/admin/routes/{id}/fare': {
+      patch: {
+        tags: ['Admin Routes'],
+        summary: 'Update fare and distance fields',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Fare and distance updated' } }
+      }
+    },
+    '/admin/routes/{id}/status': {
+      patch: {
+        tags: ['Admin Routes'],
+        summary: 'Toggle or update route active status',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Status updated' } }
       }
     },
     '/admin/routes/{id}/points': {
@@ -544,6 +632,79 @@ and exact road-following polyline coordinates.
           }
         },
         responses: { 200: { description: 'Submission marked as rejected' } }
+      }
+    },
+    '/admin/stops': {
+      get: {
+        tags: ['Admin Stops'],
+        summary: 'List all stops and auto stands with search and pagination',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'search', in: 'query', schema: { type: 'string' } },
+          { name: 'isActive', in: 'query', schema: { type: 'boolean' } },
+          { name: 'page', in: 'query', schema: { type: 'integer', default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } }
+        ],
+        responses: { 200: { description: 'List of stops' } }
+      },
+      post: {
+        tags: ['Admin Stops'],
+        summary: 'Create a new stop or auto stand',
+        security: [{ bearerAuth: [] }],
+        responses: { 201: { description: 'Stop created' } }
+      }
+    },
+    '/admin/stops/{id}': {
+      get: {
+        tags: ['Admin Stops'],
+        summary: 'Get details of a stop with departing and arriving routes',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Stop details' } }
+      },
+      put: {
+        tags: ['Admin Stops'],
+        summary: 'Update stop name, coordinates, or format',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Stop updated' } }
+      },
+      delete: {
+        tags: ['Admin Stops'],
+        summary: 'Delete or deactivate a stop (protected against referenced stops)',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'permanent', in: 'query', schema: { type: 'boolean', default: false } }
+        ],
+        responses: {
+          200: { description: 'Stop deleted or deactivated' },
+          409: { description: 'Referenced by active routes' }
+        }
+      }
+    },
+    '/admin/stops/{id}/routes': {
+      get: {
+        tags: ['Admin Stops'],
+        summary: 'Get all routes connected to a stop',
+        security: [{ bearerAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { 200: { description: 'Connected routes' } }
+      }
+    },
+    '/admin/activity-logs': {
+      get: {
+        tags: ['Admin Audit Logs'],
+        summary: 'Query administrative activity audit trail',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'adminId', in: 'query', schema: { type: 'integer' } },
+          { name: 'entityType', in: 'query', schema: { type: 'string' } },
+          { name: 'action', in: 'query', schema: { type: 'string' } },
+          { name: 'page', in: 'query', schema: { type: 'integer', default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } }
+        ],
+        responses: { 200: { description: 'Audit logs' } }
       }
     }
   }

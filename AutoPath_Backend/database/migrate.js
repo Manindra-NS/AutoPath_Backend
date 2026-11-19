@@ -39,10 +39,19 @@ export async function runMigrations() {
         .split('\n')
         .filter(line => {
           const trimmed = line.trim().toUpperCase();
-          return !trimmed.startsWith('ALTER TABLE') || !trimmed.includes('ROW LEVEL SECURITY');
+          if (trimmed.startsWith('ALTER TABLE') && trimmed.includes('ROW LEVEL SECURITY')) return false;
+          if (trimmed.startsWith('ALTER TABLE') && trimmed.includes('ADD COLUMN')) return false;
+          return true;
         })
         .join('\n')
+        .replace(/DROP\s+POLICY[\s\S]*?;/gi, '-- skipped drop policy for pg-mem')
         .replace(/CREATE\s+POLICY[\s\S]*?;/gi, '-- skipped policy for pg-mem');
+    }
+
+    const withoutComments = sql.replace(/--.*$/gm, '').trim();
+    if (!withoutComments) {
+      console.log(`ℹ️  [Migration] Skipped (empty or unsupported in pg-mem): ${file}`);
+      continue;
     }
 
     console.log(`🔄 [Migration] Executing: ${file}...`);

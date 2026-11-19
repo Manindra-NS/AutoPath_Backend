@@ -66,6 +66,29 @@ export async function getContributionById(req, res, next) {
 }
 
 /**
+ * Controller: PUT /api/admin/contributions/:id
+ * Protected admin endpoint to edit a pending contribution prior to approval.
+ */
+export async function updateContribution(req, res, next) {
+  try {
+    const result = await contributionService.updateContribution(
+      req.params.id,
+      req.body,
+      req.admin,
+      req
+    );
+
+    res.json({
+      success: true,
+      message: 'Route contribution details updated successfully.',
+      data: result
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
  * Controller: POST /api/admin/contributions/:id/approve
  * Protected admin endpoint to approve and publish a submission into production tables.
  */
@@ -77,7 +100,8 @@ export async function approveContribution(req, res, next) {
     const result = await contributionService.approveContribution(
       req.params.id,
       req.admin.id,
-      adminNotes
+      adminNotes,
+      req
     );
 
     res.json({
@@ -102,7 +126,8 @@ export async function rejectContribution(req, res, next) {
     const result = await contributionService.rejectContribution(
       req.params.id,
       req.admin.id,
-      rejectionReason
+      rejectionReason,
+      req
     );
 
     res.json({

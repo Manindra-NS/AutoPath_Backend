@@ -61,3 +61,13 @@ export function createRateLimiter(options = {}) {
   };
 }
 
+/**
+ * Admin Login Rate Limiter:
+ * Maximum 10 login attempts per IP per 15-minute window.
+ */
+export const adminLoginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Too many administrator login attempts from this IP address. Please try again after 15 minutes.'
+});
+
