@@ -22,8 +22,10 @@ CREATE TABLE IF NOT EXISTS route_submissions (
     status VARCHAR(50) DEFAULT 'pending' NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
     verification_notes TEXT,
     approved_route_id VARCHAR(64) REFERENCES routes(id) ON DELETE SET NULL,
+    contributed_by_user_id UUID,
     metadata JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     reviewed_at TIMESTAMP WITH TIME ZONE,
     reviewed_by INTEGER REFERENCES admins(id) ON DELETE SET NULL
 );

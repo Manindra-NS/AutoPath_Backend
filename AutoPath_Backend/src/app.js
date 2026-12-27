@@ -9,8 +9,11 @@ import { serveSwagger, setupSwagger, swaggerSpec } from './docs/swagger.js';
 import stopRoutes from './routes/stopRoutes.js';
 import routeRoutes from './routes/routeRoutes.js';
 import locationRoutes from './routes/locationRoutes.js';
+import discoveryRoutes from './routes/discoveryRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
 import contributionRoutes from './routes/contributionRoutes.js';
+import authRoutes from './routes/authRoutes.js';
+import { getAuthConfig } from './controllers/authController.js';
 
 const app = express();
 
@@ -23,7 +26,10 @@ app.use(
 );
 
 // Cross-Origin Resource Sharing (CORS) Configuration
-const allowedOrigins = config.corsOrigins;
+const allowedOrigins = [...new Set([
+  ...config.corsOrigins,
+  ...(config.googleAuth?.allowedOrigins || [])
+])];
 const corsOptions = {
   origin: (origin, callback) => {
     // Allow requests with no origin (such as mobile apps, curl, or Postman)
@@ -32,7 +38,7 @@ const corsOptions = {
       callback(null, true);
     } else {
       // In local development, permit any localhost, 127.0.0.1, or IPv6 [::1] port
-      if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin)) {
+      if (config.nodeEnv !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin)) {
         return callback(null, true);
       }
       callback(new Error(`CORS blocked request from origin: ${origin}`));
@@ -95,6 +101,10 @@ app.use('/api/stands', stopRoutes);
 
 app.use('/api/routes', routeRoutes);
 app.use('/api/locations', locationRoutes);
+app.use('/api/discovery', discoveryRoutes);
+// Public auth configuration alias (matches /health + /api/health convention)
+app.get('/auth/config', getAuthConfig);
+app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/contributions', contributionRoutes);
 

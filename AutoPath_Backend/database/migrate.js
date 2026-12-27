@@ -16,6 +16,19 @@ export async function runMigrations() {
     .filter(f => f.endsWith('.sql'))
     .sort();
 
+  let hasSupabaseRoles = false;
+  if (!usingMemory) {
+    try {
+      const rolesRes = await query(
+        "SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated', 'service_role')"
+      );
+      const foundRoles = new Set((rolesRes.rows || []).map(r => r.rolname));
+      hasSupabaseRoles = foundRoles.has('anon') && foundRoles.has('authenticated') && foundRoles.has('service_role');
+    } catch {
+      hasSupabaseRoles = false;
+    }
+  }
+
   for (const file of files) {
     const migrationPath = path.join(migrationsDir, file);
     let sql = fs.readFileSync(migrationPath, 'utf8');
@@ -33,19 +46,20 @@ export async function runMigrations() {
       }
     }
 
-    // If using in-memory pg-mem adapter during tests, strip RLS/POLICY statements unsupported by pg-mem
-    if (usingMemory) {
+    // Strip Supabase-only RLS/POLICY statements when running on in-memory pg-mem
+    // or standard PostgreSQL instances without Supabase roles (anon/authenticated/service_role).
+    if (usingMemory || !hasSupabaseRoles) {
       sql = sql
         .split('\n')
         .filter(line => {
           const trimmed = line.trim().toUpperCase();
           if (trimmed.startsWith('ALTER TABLE') && trimmed.includes('ROW LEVEL SECURITY')) return false;
-          if (trimmed.startsWith('ALTER TABLE') && trimmed.includes('ADD COLUMN')) return false;
+          if (usingMemory && trimmed.startsWith('ALTER TABLE') && trimmed.includes('ADD COLUMN')) return false;
           return true;
         })
         .join('\n')
-        .replace(/DROP\s+POLICY[\s\S]*?;/gi, '-- skipped drop policy for pg-mem')
-        .replace(/CREATE\s+POLICY[\s\S]*?;/gi, '-- skipped policy for pg-mem');
+        .replace(/DROP\s+POLICY[\s\S]*?;/gi, '-- skipped drop policy (no Supabase roles)')
+        .replace(/CREATE\s+POLICY[\s\S]*?;/gi, '-- skipped create policy (no Supabase roles)');
     }
 
     const withoutComments = sql.replace(/--.*$/gm, '').trim();

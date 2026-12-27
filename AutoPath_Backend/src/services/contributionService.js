@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { query, transaction } from '../config/database.js';
 import { ApiError } from '../middleware/errorMiddleware.js';
 import { calculateHaversineDistance } from '../validators/contributionValidator.js';
+import { validateCoordinate } from '../validators/routeValidator.js';
 import { getRouteById } from './routeService.js';
 import { logAdminActivity } from './auditService.js';
 
@@ -24,7 +25,7 @@ function slugify(text) {
  * Finds an existing stop or creates a new one inside a transaction.
  * Reuses existing stops by exact name or geographic proximity (< 100 meters).
  */
-async function findOrCreateStop(client, name, lat, lng, isStand = true) {
+async function findOrCreateStop(client, name, lat, lng, isStand = true, contributedByUserId = null) {
   // 1. Try exact or case-insensitive name match
   const nameRes = await client.query(
     'SELECT * FROM stops WHERE LOWER(stop_name) = LOWER($1) AND is_active = TRUE LIMIT 1',
@@ -57,11 +58,11 @@ async function findOrCreateStop(client, name, lat, lng, isStand = true) {
     INSERT INTO stops (
       id, stop_name, bengali_name, latitude, longitude,
       coords_description, service_span, stand_format, queue_system,
-      tier, is_stand, is_active
+      tier, is_stand, is_active, contributed_by_user_id
     ) VALUES (
       $1, $2, $3, $4, $5,
       $6, $7, $8, $9,
-      $10, $11, TRUE
+      $10, $11, TRUE, $12
     )
     RETURNING *
   `;
@@ -77,7 +78,8 @@ async function findOrCreateStop(client, name, lat, lng, isStand = true) {
     isStand ? 'Standard Auto Stand' : 'Intermediate Passenger Stop',
     'Community Regulated',
     isStand ? 'COMMUNITY CONTRIBUTED' : 'INTERMEDIATE STOP',
-    Boolean(isStand)
+    Boolean(isStand),
+    contributedByUserId || null
   ]);
 
   return newStop.rows[0];
@@ -87,7 +89,7 @@ async function findOrCreateStop(client, name, lat, lng, isStand = true) {
  * Submits a new community auto route contribution.
  * Saves into route_submissions with status 'pending'.
  */
-export async function createContribution(validatedData, clientMeta = {}) {
+export async function createContribution(validatedData, clientMeta = {}, user = null) {
   const {
     start_name,
     end_name,
@@ -182,19 +184,21 @@ export async function createContribution(validatedData, clientMeta = {}) {
     submitted_at: new Date().toISOString()
   };
 
+  const contributedByUserId = user?.id || null;
+
   const insertSql = `
     INSERT INTO route_submissions (
       id, start_name, end_name, start_latitude, start_longitude,
       end_latitude, end_longitude, route_points, description,
       route_name, estimated_fare, distance_km, submitted_by,
-      status, is_bidirectional, direction, metadata
+      status, is_bidirectional, direction, contributed_by_user_id, metadata
     ) VALUES (
       $1, $2, $3, $4, $5,
       $6, $7, $8, $9,
       $10, $11, $12, $13,
-      'pending', $14, $15, $16
+      'pending', $14, $15, $16, $17
     )
-    RETURNING id, start_name, end_name, route_name, status, is_bidirectional, direction, distance_km, created_at
+    RETURNING id, start_name, end_name, route_name, status, is_bidirectional, direction, distance_km, contributed_by_user_id, created_at, updated_at
   `;
 
   const result = await query(insertSql, [
@@ -210,9 +214,10 @@ export async function createContribution(validatedData, clientMeta = {}) {
     route_name,
     estimated_fare,
     distance_km,
-    submitted_by,
+    submitted_by || (user?.display_name || user?.email || null),
     isBidirectionalVal,
     directionVal,
+    contributedByUserId,
     JSON.stringify(metadata)
   ]);
 
@@ -228,7 +233,10 @@ export async function createContribution(validatedData, clientMeta = {}) {
     is_bidirectional: Boolean(row.is_bidirectional ?? isBidirectionalVal),
     direction: row.direction || directionVal,
     distance_km: parseFloat(row.distance_km),
-    created_at: row.created_at
+    contributed_by_user_id: row.contributed_by_user_id || null,
+    contributedByUserId: row.contributed_by_user_id || null,
+    created_at: row.created_at,
+    updated_at: row.updated_at || row.created_at
   };
 }
 
@@ -318,7 +326,10 @@ export async function getAllContributions({ status = 'all', page = 1, limit = 20
       status: row.status,
       verification_notes: row.verification_notes,
       approved_route_id: row.approved_route_id,
+      contributed_by_user_id: row.contributed_by_user_id || null,
+      contributedByUserId: row.contributed_by_user_id || null,
       created_at: row.created_at,
+      updated_at: row.updated_at || row.created_at,
       reviewed_at: row.reviewed_at,
       reviewed_by: row.reviewed_by ? {
         id: row.reviewed_by,
@@ -390,8 +401,11 @@ export async function getContributionById(id) {
     status: row.status,
     verification_notes: row.verification_notes,
     approved_route_id: row.approved_route_id,
+    contributed_by_user_id: row.contributed_by_user_id || null,
+    contributedByUserId: row.contributed_by_user_id || null,
     metadata: row.metadata,
     created_at: row.created_at,
+    updated_at: row.updated_at || row.created_at,
     reviewed_at: row.reviewed_at,
     reviewed_by: row.reviewed_by ? {
       id: row.reviewed_by,
@@ -452,6 +466,8 @@ export async function updateContribution(id, updateData, admin = null, req = nul
     routePoints, metadata, id
   ]);
 
+  await query('UPDATE route_submissions SET updated_at = CURRENT_TIMESTAMP WHERE id = $1', [id]);
+
   await logAdminActivity({
     adminId: admin?.id,
     adminUsername: admin?.username,
@@ -461,6 +477,112 @@ export async function updateContribution(id, updateData, admin = null, req = nul
     details: { updatedFields: Object.keys(updateData) },
     req
   });
+
+  return getContributionById(id);
+}
+
+/**
+ * Updates a pending contribution submitted through the public Contribute endpoint.
+ * Enforces ownership checks:
+ * - If a submission belongs to a user, only that user (or an admin) may update it.
+ * - Anonymous submissions may be updated when REQUIRE_AUTH_FOR_CONTRIBUTIONS=false,
+ *   or claimed by the signed-in user updating them.
+ * - Never allows spoofing status, reviewed_by, reviewed_at, or contributed_by_user_id.
+ */
+export async function updateUserContribution(id, updateData = {}, user = null) {
+  const subRes = await query('SELECT * FROM route_submissions WHERE id = $1', [id]);
+  if (subRes.rows.length === 0) {
+    throw new ApiError(`Route submission with ID '${id}' not found.`, 404);
+  }
+
+  const sub = subRes.rows[0];
+  if (sub.status !== 'pending') {
+    throw new ApiError(
+      `Cannot edit submission '${id}' because it has already been reviewed with status '${sub.status}'.`,
+      400
+    );
+  }
+
+  // Protect user-owned submissions from anonymous or cross-user edits
+  if (sub.contributed_by_user_id) {
+    if (!user) {
+      throw new ApiError('Please sign in with Google before contributing.', 401, null, 'AUTH_REQUIRED_FOR_CONTRIBUTIONS');
+    }
+    if (sub.contributed_by_user_id !== user.id && user.role !== 'admin') {
+      throw new ApiError('You do not have permission to update another user\'s contribution.', 403);
+    }
+  }
+
+  const startName = typeof updateData.start_name === 'string' && updateData.start_name.trim()
+    ? updateData.start_name.trim()
+    : sub.start_name;
+  const endName = typeof updateData.end_name === 'string' && updateData.end_name.trim()
+    ? updateData.end_name.trim()
+    : sub.end_name;
+
+  const startLat = updateData.start_latitude !== undefined ? updateData.start_latitude : sub.start_latitude;
+  const startLng = updateData.start_longitude !== undefined ? updateData.start_longitude : sub.start_longitude;
+  const endLat = updateData.end_latitude !== undefined ? updateData.end_latitude : sub.end_latitude;
+  const endLng = updateData.end_longitude !== undefined ? updateData.end_longitude : sub.end_longitude;
+
+  const validStart = validateCoordinate(startLat, startLng, 'Start stop');
+  const validEnd = validateCoordinate(endLat, endLng, 'End stop');
+
+  let routePoints = sub.route_points;
+  if (updateData.route_points !== undefined) {
+    if (!Array.isArray(updateData.route_points) || updateData.route_points.length < 2) {
+      throw new ApiError('route_points must be an array with at least 2 coordinate points.', 400);
+    }
+    routePoints = updateData.route_points.map((pt, idx) => {
+      const lat = Array.isArray(pt) ? pt[0] : (pt.latitude ?? pt.lat);
+      const lng = Array.isArray(pt) ? pt[1] : (pt.longitude ?? pt.lng ?? pt.lon);
+      const valid = validateCoordinate(lat, lng, `Route point #${idx + 1}`);
+      return typeof pt === 'object' && pt !== null && !Array.isArray(pt)
+        ? { ...pt, latitude: valid.latitude, longitude: valid.longitude, sequence: pt.sequence ?? idx + 1 }
+        : { latitude: valid.latitude, longitude: valid.longitude, sequence: idx + 1 };
+    });
+  }
+
+  const routeName = updateData.route_name !== undefined ? updateData.route_name : sub.route_name;
+  const description = updateData.description !== undefined ? updateData.description : sub.description;
+  const estimatedFare = updateData.estimated_fare !== undefined ? updateData.estimated_fare : sub.estimated_fare;
+  const distanceKm = updateData.distance_km !== undefined ? parseFloat(updateData.distance_km) : sub.distance_km;
+  const contributedByUserId = sub.contributed_by_user_id || user?.id || null;
+
+  const updateSql = `
+    UPDATE route_submissions SET
+      start_name = $1,
+      end_name = $2,
+      start_latitude = $3,
+      start_longitude = $4,
+      end_latitude = $5,
+      end_longitude = $6,
+      route_name = $7,
+      description = $8,
+      estimated_fare = $9,
+      distance_km = $10,
+      route_points = $11,
+      contributed_by_user_id = $12,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = $13
+    RETURNING *
+  `;
+
+  await query(updateSql, [
+    startName,
+    endName,
+    validStart.latitude,
+    validStart.longitude,
+    validEnd.latitude,
+    validEnd.longitude,
+    routeName,
+    description,
+    estimatedFare,
+    distanceKm,
+    typeof routePoints === 'string' ? routePoints : JSON.stringify(routePoints),
+    contributedByUserId,
+    id
+  ]);
 
   return getContributionById(id);
 }
@@ -512,8 +634,9 @@ export async function approveContribution(id, adminId, verificationNotes = '', r
     const endLat = parseFloat(sub.end_latitude);
     const endLng = parseFloat(sub.end_longitude);
 
-    const sourceStop = await findOrCreateStop(client, sub.start_name, startLat, startLng);
-    const destStop = await findOrCreateStop(client, sub.end_name, endLat, endLng);
+    const contributorUserId = sub.contributed_by_user_id || null;
+    const sourceStop = await findOrCreateStop(client, sub.start_name, startLat, startLng, true, contributorUserId);
+    const destStop = await findOrCreateStop(client, sub.end_name, endLat, endLng, true, contributorUserId);
 
     // 4. Determine route ID: check if this modifies an existing route or is brand new
     let routeId = null;
@@ -599,7 +722,7 @@ export async function approveContribution(id, adminId, verificationNotes = '', r
           fare_range, fare_fixed, govt_share_fare, fare_type,
           distance, distance_km, est_travel, est_travel_min,
           queue_freq, is_direct, is_recommended, route_type,
-          category, status, notes, description, is_active, is_bidirectional
+          category, status, notes, description, is_active, is_bidirectional, contributed_by_user_id
         ) VALUES (
           $1, $2, $3, $4, $5,
           $6, $7, $8,
@@ -607,7 +730,7 @@ export async function approveContribution(id, adminId, verificationNotes = '', r
           $11, $12, $13, $14,
           $15, $16, $17, $18,
           $19, $20, $21, $22,
-          $23, $24, $25, $26, TRUE, $27
+          $23, $24, $25, $26, TRUE, $27, $28
         )
       `;
 
@@ -638,7 +761,8 @@ export async function approveContribution(id, adminId, verificationNotes = '', r
         'Active Queue Now',
         sub.description || 'Community verified auto corridor',
         sub.description || 'Community submitted auto route',
-        isBidirectional
+        isBidirectional,
+        contributorUserId
       ]);
     }
 
@@ -687,7 +811,7 @@ export async function approveContribution(id, adminId, verificationNotes = '', r
     for (const s of intermediateStopsToProcess) {
       if (s.name && s.lat && s.lng) {
         // Resolve or create stop in the stops registry
-        const intermediateStop = await findOrCreateStop(client, s.name, s.lat, s.lng, Boolean(s.isStand));
+        const intermediateStop = await findOrCreateStop(client, s.name, s.lat, s.lng, Boolean(s.isStand), contributorUserId);
         intermediateStopIds.push(intermediateStop.id);
 
         const stopDistKm = calculateHaversineDistance(startLat, startLng, s.lat, s.lng);
@@ -741,7 +865,8 @@ export async function approveContribution(id, adminId, verificationNotes = '', r
         reviewed_at = CURRENT_TIMESTAMP,
         reviewed_by = $1,
         verification_notes = $2,
-        approved_route_id = $3
+        approved_route_id = $3,
+        updated_at = CURRENT_TIMESTAMP
       WHERE id = $4
       RETURNING *
     `;
@@ -817,7 +942,8 @@ export async function rejectContribution(id, adminId, reason = '', req = null) {
       status = 'rejected',
       reviewed_at = CURRENT_TIMESTAMP,
       reviewed_by = $1,
-      verification_notes = $2
+      verification_notes = $2,
+      updated_at = CURRENT_TIMESTAMP
     WHERE id = $3
     RETURNING *
   `;

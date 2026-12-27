@@ -32,6 +32,7 @@ CREATE TABLE stops (
     landmarks JSONB DEFAULT '[]'::jsonb,
     is_stand BOOLEAN DEFAULT TRUE,
     is_active BOOLEAN DEFAULT TRUE,
+    contributed_by_user_id UUID,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -67,6 +68,7 @@ CREATE TABLE routes (
     description TEXT,
     is_active BOOLEAN DEFAULT TRUE,
     is_bidirectional BOOLEAN DEFAULT TRUE,
+    contributed_by_user_id UUID,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );

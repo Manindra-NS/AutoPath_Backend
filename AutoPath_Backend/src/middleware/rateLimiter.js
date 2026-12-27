@@ -71,3 +71,27 @@ export const adminLoginLimiter = createRateLimiter({
   message: 'Too many administrator login attempts from this IP address. Please try again after 15 minutes.'
 });
 
+/**
+ * Google Sign-In / Auth Rate Limiter:
+ * Maximum 20 auth requests per IP per 15-minute window (configurable via env).
+ */
+export function createAuthLimiter(options = {}) {
+  return createRateLimiter({
+    windowMs: options.windowMs || 15 * 60 * 1000,
+    max: options.max || 20,
+    message: 'Too many authentication requests from this IP address. Please try again later.'
+  });
+}
+
+/**
+ * Nearby Discovery Rate Limiter:
+ * Sensible public lookup limit (default 60 requests per IP per minute).
+ */
+export function createDiscoveryLimiter(options = {}) {
+  return createRateLimiter({
+    windowMs: options.windowMs || 60 * 1000,
+    max: options.max || 60,
+    message: 'Too many nearby discovery requests from this IP address. Please try again shortly.'
+  });
+}
+

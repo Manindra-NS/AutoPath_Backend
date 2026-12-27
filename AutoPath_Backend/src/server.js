@@ -8,10 +8,10 @@ async function startServer() {
     console.log('🔄 [AutoPath] Verifying database connection...');
     const dbStatus = await checkConnection();
     if (dbStatus.inMemory) {
-      console.log('⚡ [AutoPath] Operating with in-memory PostgreSQL engine (pg-mem).');
+      console.log('⚡ [AutoPath] Operating with in-memory PostgreSQL engine (pg-mem) for test mode.');
     } else {
-      console.log('✅ [AutoPath] Connected to PostgreSQL database successfully.');
-      // Ensure initial administrator exists in production database
+      console.log(`✅ [AutoPath] Connected to PostgreSQL database '${dbStatus.database}' (${dbStatus.host}) as '${dbStatus.user}'.`);
+      // Ensure an administrator account exists without creating any demo/sample routes or stands
       const { ensureDefaultAdmin } = await import('./services/adminService.js');
       await ensureDefaultAdmin();
     }

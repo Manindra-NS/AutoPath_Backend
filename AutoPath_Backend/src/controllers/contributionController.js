@@ -2,7 +2,7 @@ import * as contributionService from '../services/contributionService.js';
 
 /**
  * Controller: POST /api/contributions
- * Public endpoint for visitors to submit new community auto routes.
+ * Public endpoint for visitors (or signed-in users) to submit new community auto routes.
  */
 export async function submitContribution(req, res, next) {
   try {
@@ -11,14 +11,43 @@ export async function submitContribution(req, res, next) {
       userAgent: req.headers['user-agent']
     };
 
-    const result = await contributionService.createContribution(req.validatedContribution, clientMeta);
+    const result = await contributionService.createContribution(
+      req.validatedContribution,
+      clientMeta,
+      req.user || null
+    );
 
     res.status(201).json({
       success: true,
       id: result.id,
       submission_id: result.id,
       status: result.status,
+      contributedByUserId: result.contributedByUserId,
+      contributed_by_user_id: result.contributed_by_user_id,
       message: 'Your auto route has been submitted successfully and is awaiting verification.',
+      data: result
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Controller: PUT /api/contributions/:id
+ * Updates a pending route contribution.
+ * Governed by REQUIRE_AUTH_FOR_CONTRIBUTIONS and ownership checks.
+ */
+export async function updateOwnContribution(req, res, next) {
+  try {
+    const result = await contributionService.updateUserContribution(
+      req.params.id,
+      req.body || {},
+      req.user || null
+    );
+
+    res.json({
+      success: true,
+      message: 'Route contribution updated successfully.',
       data: result
     });
   } catch (err) {

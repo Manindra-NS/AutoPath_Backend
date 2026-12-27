@@ -6,6 +6,7 @@ import { ApiError } from '../middleware/errorMiddleware.js';
 import { getRouteById } from './routeService.js';
 import { getStopById } from './stopService.js';
 import { logAdminActivity } from './auditService.js';
+import { validateCoordinate } from '../validators/routeValidator.js';
 
 /**
  * Generates JWT token for an admin user.
@@ -271,8 +272,20 @@ export async function getRouteWithFullDetails(id) {
 
   return {
     ...route,
-    points: pointsRes.rows,
-    stops: stopsRes.rows,
+    source_lat: route.source_lat !== null && route.source_lat !== undefined ? parseFloat(route.source_lat) : null,
+    source_lng: route.source_lng !== null && route.source_lng !== undefined ? parseFloat(route.source_lng) : null,
+    destination_lat: route.destination_lat !== null && route.destination_lat !== undefined ? parseFloat(route.destination_lat) : null,
+    destination_lng: route.destination_lng !== null && route.destination_lng !== undefined ? parseFloat(route.destination_lng) : null,
+    points: pointsRes.rows.map(p => ({
+      ...p,
+      latitude: parseFloat(p.latitude),
+      longitude: parseFloat(p.longitude)
+    })),
+    stops: stopsRes.rows.map(s => ({
+      ...s,
+      latitude: parseFloat(s.latitude),
+      longitude: parseFloat(s.longitude)
+    })),
     pathCoordinates: pointsRes.rows.map(p => [parseFloat(p.latitude), parseFloat(p.longitude)])
   };
 }
@@ -465,7 +478,7 @@ export async function createRoute(validatedData, admin = null, req = null) {
     req
   });
 
-  return getRouteById(createdRouteId);
+  return getRouteById(createdRouteId, null, false);
 }
 
 /**
@@ -497,10 +510,14 @@ export async function updateRoute(id, updateData, admin = null, req = null) {
     const status = updateData.status || current.status;
     const notes = updateData.notes !== undefined ? updateData.notes : current.notes;
     const description = updateData.description !== undefined ? updateData.description : current.description;
-    const isActive = updateData.is_active !== undefined ? Boolean(updateData.is_active) : current.is_active;
+    const isActive = updateData.is_active !== undefined
+      ? Boolean(updateData.is_active)
+      : (updateData.isActive !== undefined ? Boolean(updateData.isActive) : current.is_active);
     const isBidirectional = updateData.is_bidirectional !== undefined
       ? Boolean(updateData.is_bidirectional)
-      : (updateData.direction ? updateData.direction !== 'one_way' : (current.is_bidirectional !== undefined ? Boolean(current.is_bidirectional) : true));
+      : (updateData.isBidirectional !== undefined
+        ? Boolean(updateData.isBidirectional)
+        : (updateData.direction ? updateData.direction !== 'one_way' : (current.is_bidirectional !== undefined ? Boolean(current.is_bidirectional) : true)));
 
     const updateSql = `
       UPDATE routes SET
@@ -551,15 +568,16 @@ export async function updateRoute(id, updateData, admin = null, req = null) {
       id
     ]);
 
-    // If points are supplied in update body, replace them transactionally
-    const points = updateData.points || updateData.intermediate_points;
+    // If points are supplied in update body, validate & replace them transactionally
+    const points = updateData.points || updateData.intermediate_points || updateData.intermediatePoints;
     if (Array.isArray(points)) {
       await client.query('DELETE FROM route_points WHERE route_id = $1', [id]);
       for (let i = 0; i < points.length; i++) {
         const pt = points[i];
-        const lat = pt.latitude ?? pt.lat ?? pt[0];
-        const lng = pt.longitude ?? pt.lng ?? pt[1];
-        const seq = pt.sequence_number ?? pt.sequence ?? (i + 1);
+        const rawLat = Array.isArray(pt) ? pt[0] : (pt.latitude ?? pt.lat);
+        const rawLng = Array.isArray(pt) ? pt[1] : (pt.longitude ?? pt.lng ?? pt.lon);
+        const seq = Array.isArray(pt) ? (i + 1) : (pt.sequence_number ?? pt.sequence ?? (i + 1));
+        const { latitude: lat, longitude: lng } = validateCoordinate(rawLat, rawLng, `Point #${seq}`);
         await client.query(`
           INSERT INTO route_points (route_id, sequence_number, latitude, longitude)
           VALUES ($1, $2, $3, $4)
@@ -766,7 +784,10 @@ export async function deleteRoute(id, permanent = false, admin = null, req = nul
       await client.query('DELETE FROM route_points WHERE route_id = $1', [id]);
       await client.query('DELETE FROM route_stops WHERE route_id = $1', [id]);
       await client.query('UPDATE route_submissions SET approved_route_id = NULL WHERE approved_route_id = $1', [id]);
-      await client.query('DELETE FROM routes WHERE id = $1', [id]);
+      const delRes = await client.query('DELETE FROM routes WHERE id = $1 RETURNING id', [id]);
+      if (delRes.rowCount === 0) {
+        throw new ApiError(`Route '${id}' could not be deleted from database.`, 500);
+      }
 
       // 4. Do not automatically delete the shared stoppage records from the database.
       // Update active lines counts on the main stops table for all associated stoppages.
@@ -813,6 +834,8 @@ export async function deleteRoute(id, permanent = false, admin = null, req = nul
 
     return {
       success: true,
+      deleted: true,
+      permanent: true,
       message: `Route '${id}' and its route-specific points and stops have been permanently deleted from the database. Shared stops were preserved.`,
       data: {
         deletedRouteId: id,
@@ -1012,7 +1035,7 @@ export async function updateRoutePoint(routeId, pointId, pointData, admin = null
  * Deletes a single intermediate coordinate point.
  */
 export async function deleteRoutePoint(routeId, pointId, admin = null, req = null) {
-  await getRouteById(routeId);
+  await getRouteById(routeId, null, false);
 
   const res = await query('DELETE FROM route_points WHERE route_id = $1 AND id = $2 RETURNING *', [routeId, pointId]);
   if (res.rows.length === 0) {
@@ -1490,18 +1513,29 @@ export async function updateStop(id, stopData, admin = null, req = null) {
   const currentRes = await query('SELECT * FROM stops WHERE id = $1', [id]);
   const current = currentRes.rows[0];
 
-  const stopName = stopData.stop_name || stopData.stopName || current.stop_name;
-  const lat = stopData.latitude ?? stopData.lat ?? current.latitude;
-  const lng = stopData.longitude ?? stopData.lng ?? current.longitude;
+  const stopName = stopData.stop_name || stopData.stopName || stopData.name || current.stop_name;
+  let rawLat = stopData.latitude ?? stopData.lat;
+  let rawLng = stopData.longitude ?? stopData.lng ?? stopData.lon;
+  if (Array.isArray(stopData.coordinates) && stopData.coordinates.length >= 2) {
+    rawLat = stopData.coordinates[0];
+    rawLng = stopData.coordinates[1];
+  }
+  const hasCoordUpdate = rawLat !== undefined || rawLng !== undefined;
+  const finalLat = rawLat !== undefined ? rawLat : current.latitude;
+  const finalLng = rawLng !== undefined ? rawLng : current.longitude;
+  const { latitude: lat, longitude: lng } = hasCoordUpdate
+    ? validateCoordinate(finalLat, finalLng, `Stop "${stopName}"`)
+    : { latitude: parseFloat(current.latitude), longitude: parseFloat(current.longitude) };
+
   const bengaliName = stopData.bengali_name || stopData.bengaliName || current.bengali_name;
-  const hindiName = stopData.hindi_name !== undefined ? stopData.hindi_name : current.hindi_name;
-  const coordsDesc = stopData.coords_description !== undefined ? stopData.coords_description : current.coords_description;
-  const serviceSpan = stopData.service_span !== undefined ? stopData.service_span : current.service_span;
-  const standFormat = stopData.stand_format !== undefined ? stopData.stand_format : current.stand_format;
-  const queueSystem = stopData.queue_system !== undefined ? stopData.queue_system : current.queue_system;
+  const hindiName = stopData.hindi_name !== undefined ? stopData.hindi_name : (stopData.hindiName !== undefined ? stopData.hindiName : current.hindi_name);
+  const coordsDesc = stopData.coords_description !== undefined ? stopData.coords_description : (stopData.coordsDescription !== undefined ? stopData.coordsDescription : current.coords_description);
+  const serviceSpan = stopData.service_span !== undefined ? stopData.service_span : (stopData.serviceSpan !== undefined ? stopData.serviceSpan : current.service_span);
+  const standFormat = stopData.stand_format !== undefined ? stopData.stand_format : (stopData.standFormat !== undefined ? stopData.standFormat : current.stand_format);
+  const queueSystem = stopData.queue_system !== undefined ? stopData.queue_system : (stopData.queueSystem !== undefined ? stopData.queueSystem : current.queue_system);
   const tier = stopData.tier !== undefined ? stopData.tier : current.tier;
-  const isStand = stopData.is_stand !== undefined ? Boolean(stopData.is_stand) : current.is_stand;
-  const isActive = stopData.is_active !== undefined ? Boolean(stopData.is_active) : current.is_active;
+  const isStand = stopData.is_stand !== undefined ? Boolean(stopData.is_stand) : (stopData.isStand !== undefined ? Boolean(stopData.isStand) : current.is_stand);
+  const isActive = stopData.is_active !== undefined ? Boolean(stopData.is_active) : (stopData.isActive !== undefined ? Boolean(stopData.isActive) : current.is_active);
 
   const sql = `
     UPDATE stops SET
@@ -1588,7 +1622,10 @@ export async function deleteStop(id, forcePermanent = false, admin = null, req =
 
   // Not referenced
   if (forcePermanent) {
-    await query('DELETE FROM stops WHERE id = $1', [id]);
+    const delRes = await query('DELETE FROM stops WHERE id = $1 RETURNING id, stop_name', [id]);
+    if (delRes.rowCount === 0) {
+      throw new ApiError(`Stop '${id}' could not be deleted from database.`, 500);
+    }
     await logAdminActivity({
       adminId: admin?.id,
       adminUsername: admin?.username,
@@ -1600,8 +1637,11 @@ export async function deleteStop(id, forcePermanent = false, admin = null, req =
     });
     return {
       success: true,
+      deleted: true,
+      permanent: true,
       message: `Stop '${id}' permanently deleted from database.`,
-      action: 'deleted'
+      action: 'deleted',
+      deletedStop: delRes.rows[0]
     };
   } else {
     await query('UPDATE stops SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [id]);

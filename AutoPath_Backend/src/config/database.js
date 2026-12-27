@@ -40,11 +40,12 @@ function createPgPool() {
 export function initInMemoryDb() {
   memoryDb = newDb();
   
-  // Register necessary mock functions for pg-mem
+  // Register necessary mock functions for pg-mem (impure: true prevents result caching across rows)
   memoryDb.public.registerFunction({
     name: 'current_timestamp',
     args: [],
     returns: memoryDb.public.getType('timestamp with time zone'),
+    impure: true,
     implementation: () => new Date()
   });
 
@@ -52,6 +53,7 @@ export function initInMemoryDb() {
     name: 'gen_random_uuid',
     args: [],
     returns: memoryDb.public.getType('text'),
+    impure: true,
     implementation: () => crypto.randomUUID()
   });
 
@@ -114,28 +116,49 @@ export async function transaction(callback) {
 }
 
 /**
- * Tests the database connection.
- * If connecting to PostgreSQL fails and we are in test mode or PG is unavailable,
- * seamlessly falls back to in-memory PostgreSQL so the developer experience is friction-free.
+ * Tests the database connection against the configured PostgreSQL database.
+ * Normal startup (development/production) NEVER falls back to in-memory storage
+ * and NEVER executes automatic seed/demo data creation.
+ * In-memory pg-mem is permitted strictly during explicit automated test runs
+ * (NODE_ENV === 'test' or USE_MEMORY_DB === 'true').
  */
 export async function checkConnection() {
+  if (isInMemory) {
+    return {
+      connected: true,
+      inMemory: true,
+      database: 'pg-mem (in-memory test DB)',
+      user: 'test',
+      host: 'memory'
+    };
+  }
   try {
     const testPool = getPool();
-    const res = await testPool.query('SELECT 1 as connected');
-    return { connected: true, inMemory: isInMemory };
+    const res = await testPool.query('SELECT current_database() AS database, current_user AS db_user');
+    const row = res.rows?.[0] || {};
+    return {
+      connected: true,
+      inMemory: false,
+      database: row.database || config.db.database,
+      user: row.db_user || config.db.user,
+      host: config.db.connectionString ? 'DATABASE_URL' : `${config.db.host}:${config.db.port}`
+    };
   } catch (err) {
-    if (config.allowMemoryFallback || process.env.NODE_ENV === 'test' || process.env.USE_MEMORY_DB === 'true') {
+    if (process.env.NODE_ENV === 'test' || process.env.USE_MEMORY_DB === 'true') {
       const target = config.db.connectionString || `${config.db.host}:${config.db.port}`;
-      console.warn(`⚠️ [Database] Live PostgreSQL not reachable at ${target}.`);
-      console.warn('⚡ [Database] Auto-starting built-in in-memory PostgreSQL engine (pg-mem).');
-      console.warn('🌱 [Database] Running migrations & seeding initial Kolkata auto routes...');
-      
+      console.warn(`⚠️ [Database] PostgreSQL not reachable at ${target}. Using in-memory pg-mem strictly for tests.`);
       initInMemoryDb();
-      const { runSeeds } = await import('../../database/seed.js');
-      await runSeeds();
-      return { connected: true, inMemory: true };
+      return { connected: true, inMemory: true, database: 'pg-mem (in-memory test DB)' };
     }
-    throw err;
+    const target = config.db.connectionString
+      ? 'DATABASE_URL'
+      : `${config.db.host}:${config.db.port}/${config.db.database}`;
+    const enhancedErr = new Error(
+      `Failed to connect to PostgreSQL database (${target}): ${err.message || err.code || err}`
+    );
+    enhancedErr.code = err.code || 'DB_CONNECTION_ERROR';
+    enhancedErr.cause = err;
+    throw enhancedErr;
   }
 }
 

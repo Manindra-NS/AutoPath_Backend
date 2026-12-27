@@ -130,6 +130,7 @@ export function formatFullRoute(routeRow, pointsRows = [], stopsRows = []) {
     status: routeRow.status || 'Active Queue Now',
     notes: routeRow.notes || '',
     isActive: Boolean(routeRow.is_active),
+    contributedByUserId: routeRow.contributed_by_user_id || null,
     createdAt: routeRow.created_at,
     updatedAt: routeRow.updated_at
   };
