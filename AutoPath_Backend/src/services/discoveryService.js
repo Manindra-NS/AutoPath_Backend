@@ -1,4 +1,4 @@
-import { query, isInMemory } from '../config/database.js';
+import { query } from '../config/database.js';
 
 const EARTH_RADIUS_METERS = 6371008.8;
 const DEG_TO_RAD = Math.PI / 180;
@@ -270,7 +270,6 @@ function formatNearbyRoute(row, matchInfo) {
 
 /**
  * Builds a parameterized SQL IN ($1, $2, ...) placeholder list.
- * Avoids pg-mem edge cases with `= ANY($1)` alongside multi-table joins.
  */
 function buildInPlaceholders(values, startIndex = 1) {
   return values.map((_, idx) => `$${startIndex + idx}`).join(', ');
@@ -369,53 +368,34 @@ export async function findNearbyStandsAndRoutes({ lat, lng, radiusMeters = 100 }
   }
 
   // 3. Gather candidate active route IDs whose corridor geometry overlaps the search bounding box.
-  //    On PostgreSQL, LEAD() over sequence_number catches EVERY consecutive segment
+  //    LEAD() over sequence_number catches EVERY consecutive segment
   //    even when sequence_number has gaps (e.g. after deleting an intermediate point).
   const corridorCandidateIds = new Set();
 
-  const segmentCandidateQuery = isInMemory
-    ? query(
-        `SELECT DISTINCT p1.route_id
-         FROM route_points p1
-         JOIN route_points p2
-           ON p2.route_id = p1.route_id
-          AND p2.sequence_number = p1.sequence_number + 1
-         JOIN routes r ON r.id = p1.route_id
-         JOIN stops src ON src.id = r.source_stop_id
-         JOIN stops dest ON dest.id = r.destination_stop_id
-         WHERE r.is_active = TRUE
-           AND src.is_active = TRUE
-           AND dest.is_active = TRUE
-           AND (p1.latitude <= $2 OR p2.latitude <= $2)
-           AND (p1.latitude >= $1 OR p2.latitude >= $1)
-           AND (p1.longitude <= $4 OR p2.longitude <= $4)
-           AND (p1.longitude >= $3 OR p2.longitude >= $3)`,
-        [bbox.minLat, bbox.maxLat, bbox.minLng, bbox.maxLng]
-      )
-    : query(
-        `SELECT DISTINCT seg.route_id
-         FROM (
-           SELECT
-             p.route_id,
-             p.latitude AS lat1,
-             p.longitude AS lng1,
-             LEAD(p.latitude) OVER (PARTITION BY p.route_id ORDER BY p.sequence_number ASC) AS lat2,
-             LEAD(p.longitude) OVER (PARTITION BY p.route_id ORDER BY p.sequence_number ASC) AS lng2
-           FROM route_points p
-           JOIN routes r ON r.id = p.route_id
-           JOIN stops src ON src.id = r.source_stop_id
-           JOIN stops dest ON dest.id = r.destination_stop_id
-           WHERE r.is_active = TRUE
-             AND src.is_active = TRUE
-             AND dest.is_active = TRUE
-         ) seg
-         WHERE seg.lat2 IS NOT NULL
-           AND LEAST(seg.lat1, seg.lat2) <= $2
-           AND GREATEST(seg.lat1, seg.lat2) >= $1
-           AND LEAST(seg.lng1, seg.lng2) <= $4
-           AND GREATEST(seg.lng1, seg.lng2) >= $3`,
-        [bbox.minLat, bbox.maxLat, bbox.minLng, bbox.maxLng]
-      );
+  const segmentCandidateQuery = query(
+    `SELECT DISTINCT seg.route_id
+     FROM (
+       SELECT
+         p.route_id,
+         p.latitude AS lat1,
+         p.longitude AS lng1,
+         LEAD(p.latitude) OVER (PARTITION BY p.route_id ORDER BY p.sequence_number ASC) AS lat2,
+         LEAD(p.longitude) OVER (PARTITION BY p.route_id ORDER BY p.sequence_number ASC) AS lng2
+       FROM route_points p
+       JOIN routes r ON r.id = p.route_id
+       JOIN stops src ON src.id = r.source_stop_id
+       JOIN stops dest ON dest.id = r.destination_stop_id
+       WHERE r.is_active = TRUE
+         AND src.is_active = TRUE
+         AND dest.is_active = TRUE
+     ) seg
+     WHERE seg.lat2 IS NOT NULL
+       AND LEAST(seg.lat1, seg.lat2) <= $2
+       AND GREATEST(seg.lat1, seg.lat2) >= $1
+       AND LEAST(seg.lng1, seg.lng2) <= $4
+       AND GREATEST(seg.lng1, seg.lng2) >= $3`,
+    [bbox.minLat, bbox.maxLat, bbox.minLng, bbox.maxLng]
+  );
 
   const [pointHitRes, segHitRes, fallbackRoutesRes] = await Promise.all([
     query(

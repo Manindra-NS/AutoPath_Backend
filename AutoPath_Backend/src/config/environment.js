@@ -1,6 +1,16 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+const connectionString = process.env.DATABASE_URL ? process.env.DATABASE_URL.trim() : null;
+const isProduction = (process.env.NODE_ENV || 'development') === 'production';
+const isSupabaseUrl = Boolean(connectionString && /supabase\.(co|com)/i.test(connectionString));
+
+// Always use SSL for Supabase and in production unless explicitly disabled outside production
+const useDbSsl =
+  process.env.DB_SSL === 'true' ||
+  isSupabaseUrl ||
+  (isProduction && process.env.DB_SSL !== 'false');
+
 export const config = {
   port: parseInt(process.env.PORT, 10) || 5000,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -8,18 +18,10 @@ export const config = {
     ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()) 
     : ['http://localhost:5173', 'http://127.0.0.1:5173'],
 
-  // Database Fallback setting (strictly false by default so normal startup requires real PostgreSQL)
-  allowMemoryFallback: process.env.ALLOW_MEMORY_FALLBACK === 'true',
-  
-  // Database Configuration
+  // Supabase PostgreSQL Database Configuration
   db: {
-    connectionString: process.env.DATABASE_URL ? process.env.DATABASE_URL.trim() : null,
-    host: process.env.DB_HOST || 'localhost',
-    port: parseInt(process.env.DB_PORT, 10) || 5432,
-    user: process.env.DB_USER || 'postgres',
-    password: process.env.DB_PASSWORD || 'postgres',
-    database: process.env.DB_NAME || 'autopath',
-    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : false,
+    connectionString,
+    ssl: useDbSsl ? { rejectUnauthorized: false } : false,
     max: parseInt(process.env.DB_MAX_CONNECTIONS, 10) || 20,
     idleTimeoutMillis: parseInt(process.env.DB_IDLE_TIMEOUT_MS, 10) || 30000,
     connectionTimeoutMillis: parseInt(process.env.DB_CONNECTION_TIMEOUT_MS, 10) || 10000

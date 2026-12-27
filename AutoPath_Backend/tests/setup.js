@@ -1,5 +1,4 @@
-import { initInMemoryDb } from '../src/config/database.js';
-import { runSeeds } from '../database/seed.js';
+import { checkConnection } from '../src/config/database.js';
 import { adminLogin } from '../src/services/adminService.js';
 import { config } from '../src/config/environment.js';
 
@@ -12,18 +11,10 @@ export async function setupTestEnvironment() {
   }
 
   process.env.NODE_ENV = 'test';
-  process.env.USE_MEMORY_DB = 'true';
-
-  // Ensure standard test credentials and deterministic flag default during automated testing
-  config.admin.username = 'admin';
-  config.admin.password = 'Admin@AutoPath2026';
   config.auth.requireAuthForContributions = false;
 
-  // Initialize in-memory PostgreSQL engine for ultra-fast, isolated testing
-  initInMemoryDb();
-
-  // Run database migrations and seed data
-  await runSeeds();
+  // Connect strictly to the configured PostgreSQL DATABASE_URL (no pg-mem fallback)
+  await checkConnection();
 
   // Obtain admin authentication token for tests
   const authRes = await adminLogin(config.admin.username, config.admin.password);
@@ -32,4 +23,3 @@ export async function setupTestEnvironment() {
 
   return { token: cachedToken };
 }
-

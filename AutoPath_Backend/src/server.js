@@ -5,16 +5,12 @@ import { checkConnection, closePool } from './config/database.js';
 
 async function startServer() {
   try {
-    console.log('🔄 [AutoPath] Verifying database connection...');
+    console.log('🔄 [AutoPath] Verifying Supabase PostgreSQL connection...');
     const dbStatus = await checkConnection();
-    if (dbStatus.inMemory) {
-      console.log('⚡ [AutoPath] Operating with in-memory PostgreSQL engine (pg-mem) for test mode.');
-    } else {
-      console.log(`✅ [AutoPath] Connected to PostgreSQL database '${dbStatus.database}' (${dbStatus.host}) as '${dbStatus.user}'.`);
-      // Ensure an administrator account exists without creating any demo/sample routes or stands
-      const { ensureDefaultAdmin } = await import('./services/adminService.js');
-      await ensureDefaultAdmin();
-    }
+    console.log(`✅ [AutoPath] Connected to PostgreSQL database '${dbStatus.database}' (${dbStatus.host}) as '${dbStatus.user}'.`);
+    // Ensure an administrator account exists without creating any demo/sample routes or stands
+    const { ensureDefaultAdmin } = await import('./services/adminService.js');
+    await ensureDefaultAdmin();
 
     const server = app.listen(config.port, () => {
       console.log(`=======================================================`);

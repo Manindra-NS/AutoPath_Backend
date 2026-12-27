@@ -1,71 +1,34 @@
-import crypto from 'crypto';
 import pg from 'pg';
-import { newDb } from 'pg-mem';
 import { config } from './environment.js';
 
 const { Pool } = pg;
 
 let pool = null;
-let memoryDb = null;
-let isInMemory = false;
+
+function assertDatabaseConfig() {
+  if (!config.db.connectionString) {
+    const err = new Error(
+      'Missing DATABASE_URL environment variable. Configure your Supabase PostgreSQL connection string in DATABASE_URL (and set DB_SSL=true in production).'
+    );
+    err.code = 'DB_CONNECTION_ERROR';
+    throw err;
+  }
+}
 
 function createPgPool() {
-  const poolConfig = config.db.connectionString
-    ? {
-        connectionString: config.db.connectionString,
-        ssl: config.db.ssl,
-        max: config.db.max,
-        idleTimeoutMillis: config.db.idleTimeoutMillis,
-        connectionTimeoutMillis: config.db.connectionTimeoutMillis || 10000
-      }
-    : {
-        host: config.db.host,
-        port: config.db.port,
-        user: config.db.user,
-        password: config.db.password,
-        database: config.db.database,
-        ssl: config.db.ssl,
-        max: config.db.max,
-        idleTimeoutMillis: config.db.idleTimeoutMillis,
-        connectionTimeoutMillis: config.db.connectionTimeoutMillis || 10000
-      };
+  assertDatabaseConfig();
 
-  return new Pool(poolConfig);
+  return new Pool({
+    connectionString: config.db.connectionString,
+    ssl: config.db.ssl,
+    max: config.db.max,
+    idleTimeoutMillis: config.db.idleTimeoutMillis,
+    connectionTimeoutMillis: config.db.connectionTimeoutMillis || 10000
+  });
 }
 
 /**
- * Initializes in-memory PostgreSQL instance using pg-mem.
- * Useful for automated tests and standalone development when local PG is not running.
- */
-export function initInMemoryDb() {
-  memoryDb = newDb();
-  
-  // Register necessary mock functions for pg-mem (impure: true prevents result caching across rows)
-  memoryDb.public.registerFunction({
-    name: 'current_timestamp',
-    args: [],
-    returns: memoryDb.public.getType('timestamp with time zone'),
-    impure: true,
-    implementation: () => new Date()
-  });
-
-  memoryDb.public.registerFunction({
-    name: 'gen_random_uuid',
-    args: [],
-    returns: memoryDb.public.getType('text'),
-    impure: true,
-    implementation: () => crypto.randomUUID()
-  });
-
-  isInMemory = true;
-  const adapter = memoryDb.adapters.createPg();
-  pool = new adapter.Pool();
-  console.log('⚡ [Database] Initialized in-memory PostgreSQL adapter (pg-mem).');
-  return pool;
-}
-
-/**
- * Get or initialize the active database pool.
+ * Get or initialize the active PostgreSQL database pool (Supabase).
  */
 export function getPool() {
   if (!pool) {
@@ -75,7 +38,7 @@ export function getPool() {
 }
 
 /**
- * Executes a query with parameters using the active database pool.
+ * Executes a parameterized query using the active PostgreSQL pool.
  * @param {string} text - SQL query text
  * @param {Array} params - Query parameters
  * @returns {Promise<pg.QueryResult>}
@@ -116,45 +79,28 @@ export async function transaction(callback) {
 }
 
 /**
- * Tests the database connection against the configured PostgreSQL database.
- * Normal startup (development/production) NEVER falls back to in-memory storage
- * and NEVER executes automatic seed/demo data creation.
- * In-memory pg-mem is permitted strictly during explicit automated test runs
- * (NODE_ENV === 'test' or USE_MEMORY_DB === 'true').
+ * Verifies the connection to the configured Supabase PostgreSQL database.
+ * Fails loudly if DATABASE_URL is missing or unreachable — never falls back to
+ * in-memory storage and never executes automatic seed/demo data creation.
  */
 export async function checkConnection() {
-  if (isInMemory) {
-    return {
-      connected: true,
-      inMemory: true,
-      database: 'pg-mem (in-memory test DB)',
-      user: 'test',
-      host: 'memory'
-    };
-  }
+  assertDatabaseConfig();
+
   try {
     const testPool = getPool();
-    const res = await testPool.query('SELECT current_database() AS database, current_user AS db_user');
+    const res = await testPool.query(
+      'SELECT current_database() AS database, current_user AS db_user'
+    );
     const row = res.rows?.[0] || {};
     return {
       connected: true,
-      inMemory: false,
-      database: row.database || config.db.database,
-      user: row.db_user || config.db.user,
-      host: config.db.connectionString ? 'DATABASE_URL' : `${config.db.host}:${config.db.port}`
+      database: row.database || 'postgres',
+      user: row.db_user || 'postgres',
+      host: 'DATABASE_URL'
     };
   } catch (err) {
-    if (process.env.NODE_ENV === 'test' || process.env.USE_MEMORY_DB === 'true') {
-      const target = config.db.connectionString || `${config.db.host}:${config.db.port}`;
-      console.warn(`⚠️ [Database] PostgreSQL not reachable at ${target}. Using in-memory pg-mem strictly for tests.`);
-      initInMemoryDb();
-      return { connected: true, inMemory: true, database: 'pg-mem (in-memory test DB)' };
-    }
-    const target = config.db.connectionString
-      ? 'DATABASE_URL'
-      : `${config.db.host}:${config.db.port}/${config.db.database}`;
     const enhancedErr = new Error(
-      `Failed to connect to PostgreSQL database (${target}): ${err.message || err.code || err}`
+      `Failed to connect to Supabase PostgreSQL database (DATABASE_URL): ${err.message || err.code || err}`
     );
     enhancedErr.code = err.code || 'DB_CONNECTION_ERROR';
     enhancedErr.cause = err;
@@ -163,15 +109,13 @@ export async function checkConnection() {
 }
 
 /**
- * Closes the database pool.
+ * Closes the PostgreSQL connection pool.
  */
 export async function closePool() {
   if (pool) {
     await pool.end();
     pool = null;
-    isInMemory = false;
   }
 }
 
-export { pool, isInMemory };
-
+export { pool };
